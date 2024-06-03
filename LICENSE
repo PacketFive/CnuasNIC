@@ -1,0 +1,21 @@
+CnuasNIC Licensing
+===============
+
+CnuasNIC is composed of independently-licensed parts. Each source file carries
+an SPDX-License-Identifier tag that is authoritative; the summary below is
+for convenience only.
+
+* kernel/ — Linux kernel modules (cnuas_net.ko, cnuas_ib.ko).
+  SPDX-License-Identifier: GPL-2.0-or-later
+
+* rdma-core/ — rdma-core provider plugin.
+  SPDX-License-Identifier: GPL-2.0-or-later OR Linux-OpenIB
+
+* userspace/ — Standalone libcnuas.so verbs provider.
+  SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+* qemu/ — git submodule pointing to PacketFive/qemu (GPL-2.0-or-later).
+
+Full text:
+  - https://www.gnu.org/licenses/gpl-2.0.html
+  - https://opensource.org/license/mit
