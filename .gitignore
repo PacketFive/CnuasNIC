@@ -1,0 +1,19 @@
+# Build artefacts
+*.o
+*.so
+*.so.*
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+*.symvers
+*.order
+.module-common.o
+.tmp_versions/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
