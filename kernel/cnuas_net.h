@@ -1,0 +1,74 @@
+#ifndef CNUAS_NET_H
+#define CNUAS_NET_H
+
+#include <linux/types.h>
+#include <linux/netdevice.h>
+#include <linux/pci.h>
+
+#define CNUAS_VENDOR_ID     0x1AF4
+#define CNUAS_DEVICE_ID     0x10F0
+
+#define CNUAS_MMIO_SIZE     4096
+#define CNUAS_MAX_FRAME     9216
+
+#define REG_TX_ADDR_LO       0x00
+#define REG_TX_ADDR_HI       0x04
+#define REG_TX_LEN            0x08
+#define REG_TX_DOORBELL       0x0C
+#define REG_RX_ADDR_LO       0x10
+#define REG_RX_ADDR_HI       0x14
+#define REG_RX_LEN            0x18
+#define REG_RX_STATUS         0x1C
+#define REG_IRQ_STATUS        0x20
+#define REG_IRQ_MASK          0x24
+#define REG_LINK_STATUS       0x28
+#define REG_MAC_LO            0x2C
+#define REG_MAC_HI            0x30
+
+#define IRQ_RX_COMPLETE      0x01
+#define IRQ_TX_COMPLETE      0x02
+#define IRQ_LINK_CHANGE      0x04
+#define IRQ_ALL              (IRQ_RX_COMPLETE | IRQ_TX_COMPLETE | IRQ_LINK_CHANGE)
+
+#define LINK_STATUS_UP       0x01
+#define LINK_STATUS_DOWN     0x00
+
+#define RX_STATUS_EMPTY      0x00
+#define RX_STATUS_READY      0x01
+
+#define CNUAS_DRV_NAME      "cnuas_net"
+#define CNUAS_DRV_VERSION   "0.1.0"
+
+struct cnuas_adapter {
+	struct pci_dev *pdev;
+	struct net_device *netdev;
+	void __iomem *mmio;
+	int irq;
+
+	dma_addr_t tx_dma;
+	void *tx_buf;
+
+	dma_addr_t rx_dma;
+	void *rx_buf;
+
+	struct napi_struct napi;
+
+	u64 tx_packets;
+	u64 tx_bytes;
+	u64 rx_packets;
+	u64 rx_bytes;
+	u64 tx_drops;
+	u64 rx_drops;
+};
+
+static inline u32 cnuas_read(struct cnuas_adapter *adapter, u32 reg)
+{
+	return readl(adapter->mmio + reg);
+}
+
+static inline void cnuas_write(struct cnuas_adapter *adapter, u32 reg, u32 val)
+{
+	writel(val, adapter->mmio + reg);
+}
+
+#endif
