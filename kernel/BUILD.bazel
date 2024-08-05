@@ -1,0 +1,33 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "driver_sources",
+    srcs = [
+        "Makefile",
+        "cnuas_ib.c",
+        "cnuas_ib.h",
+        "cnuas_net.c",
+        "cnuas_net.h",
+    ],
+)
+
+genrule(
+    name = "kernel_modules",
+    srcs = [
+        ":driver_sources",
+        "//linux:kernel_build",
+    ],
+    outs = [
+        "cnuas_net.ko",
+        "cnuas_ib.ko",
+    ],
+    cmd = """
+        BUILD_DIR=$$(mktemp -d)
+        cp $(locations :driver_sources) $$BUILD_DIR/
+        cd $$BUILD_DIR
+        KDIR=$$(dirname $(location //linux:kernel_build))
+        make KDIR=$$KDIR
+        cp cnuas_net.ko cnuas_ib.ko $$OLDPWD/$(RULEDIR)/
+    """,
+    tags = ["manual"],
+)
