@@ -3,6 +3,7 @@
 #include <rdma/ib_verbs.h>
 #include <rdma/ib_user_verbs.h>
 #include <rdma/ib_umem.h>
+#include <rdma/ib_mad.h>
 
 #include "cnuas_ib.h"
 
@@ -27,7 +28,8 @@ static int cnuas_query_device(struct ib_device *ibdev,
 	attr->hw_ver = 1;
 	attr->max_qp = CNUAS_MAX_QP;
 	attr->max_qp_wr = CNUAS_MAX_QP_WR;
-	attr->max_sge = CNUAS_MAX_SGE;
+	attr->max_send_sge = CNUAS_MAX_SGE;
+	attr->max_recv_sge = CNUAS_MAX_SGE;
 	attr->max_cq = CNUAS_MAX_CQ;
 	attr->max_cqe = CNUAS_MAX_CQE;
 	attr->max_mr = CNUAS_MAX_MR;
