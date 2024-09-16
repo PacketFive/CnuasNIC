@@ -46,10 +46,10 @@ static int cnuas_query_port(struct ib_device *ibdev, u32 port_num,
 			     struct ib_port_attr *attr)
 {
 	struct cnuas_dev *dev = to_cnuas_dev(ibdev);
+	bool link_up = dev->netdev ? netif_carrier_ok(dev->netdev) : false;
 
 	memset(attr, 0, sizeof(*attr));
-	attr->state = netif_carrier_ok(dev->netdev) ?
-		IB_PORT_ACTIVE : IB_PORT_DOWN;
+	attr->state = link_up ? IB_PORT_ACTIVE : IB_PORT_DOWN;
 	attr->max_mtu = IB_MTU_4096;
 	attr->active_mtu = IB_MTU_4096;
 	attr->lid = dev->lid;
@@ -61,8 +61,8 @@ static int cnuas_query_port(struct ib_device *ibdev, u32 port_num,
 	attr->port_cap_flags = IB_PORT_CM_SUP | IB_PORT_REINIT_SUP;
 	attr->max_vl_num = 1;
 	attr->subnet_timeout = 0;
-	attr->phys_state = netif_carrier_ok(dev->netdev) ?
-		IB_PORT_PHYS_STATE_LINK_UP : IB_PORT_PHYS_STATE_DISABLED;
+	attr->phys_state = link_up ? IB_PORT_PHYS_STATE_LINK_UP :
+				     IB_PORT_PHYS_STATE_DISABLED;
 	attr->active_speed = IB_SPEED_EDR;
 	attr->active_width = IB_WIDTH_4X;
 
