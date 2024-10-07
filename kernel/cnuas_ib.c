@@ -425,7 +425,7 @@ static int __init cnuas_ib_init(void)
 	struct cnuas_dev *dev;
 	int ret;
 
-	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
+	dev = ib_alloc_device(cnuas_dev, ibdev);
 	if (!dev)
 		return -ENOMEM;
 
@@ -443,12 +443,13 @@ static int __init cnuas_ib_init(void)
 	dev->ibdev.phys_port_cnt = 1;
 	dev->ibdev.num_comp_vectors = 1;
 	dev->ibdev.node_guid = cpu_to_be64(dev->node_guid);
+	dev->ibdev.dev.parent = NULL;
 
 	ib_set_device_ops(&dev->ibdev, &cnuas_ib_ops);
 
 	ret = ib_register_device(&dev->ibdev, CNUAS_IB_DRV_NAME, NULL);
 	if (ret) {
-		kfree(dev);
+		ib_dealloc_device(&dev->ibdev);
 		return ret;
 	}
 
@@ -462,7 +463,7 @@ static void __exit cnuas_ib_exit(void)
 {
 	if (cnuas_dev_instance) {
 		ib_unregister_device(&cnuas_dev_instance->ibdev);
-		kfree(cnuas_dev_instance);
+		ib_dealloc_device(&cnuas_dev_instance->ibdev);
 		cnuas_dev_instance = NULL;
 	}
 
