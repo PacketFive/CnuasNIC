@@ -317,7 +317,7 @@ static int cnuas_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto err_free_tx;
 	}
 
-	err = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_LEGACY);
+	err = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX);
 	if (err < 0)
 		goto err_free_rx;
 

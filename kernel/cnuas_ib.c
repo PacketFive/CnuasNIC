@@ -135,7 +135,7 @@ static void cnuas_cq_add_entry(struct cnuas_cq *cq, u32 qp_num,
 
 static int cnuas_create_cq(struct ib_cq *ibcq,
 			    const struct ib_cq_init_attr *attr,
-			    struct ib_udata *udata)
+			    struct uverbs_attr_bundle *attrs)
 {
 	struct cnuas_cq *cq = to_cnuas_cq(ibcq);
 	u32 num_entries = attr->cqe;
