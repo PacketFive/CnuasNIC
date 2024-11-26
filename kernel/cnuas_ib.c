@@ -382,7 +382,7 @@ static int cnuas_get_port_immutable(struct ib_device *ibdev, u32 port_num,
 
 static const struct ib_device_ops cnuas_ib_ops = {
 	.owner = THIS_MODULE,
-	.driver_id = RDMA_DRIVER_UNKNOWN,
+	.driver_id = RDMA_DRIVER_CNUAS,
 	.uverbs_abi_ver = CNUAS_ABI_VERSION,
 
 	.query_device = cnuas_query_device,
