@@ -205,7 +205,7 @@ static struct verbs_context *cnuas_alloc_context(struct ibv_device *ibdev,
 		return NULL;
 
 	if (ibv_cmd_get_context(&hctx->vctx, &cmd, sizeof(cmd),
-				NULL, &resp, sizeof(resp))) {
+				&resp, sizeof(resp))) {
 		verbs_uninit_context(&hctx->vctx);
 		free(hctx);
 		return NULL;
