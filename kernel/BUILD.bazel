@@ -8,6 +8,7 @@ filegroup(
         "cnuas_ib.h",
         "cnuas_net.c",
         "cnuas_net.h",
+        "cnuas_proto.h",
     ],
 )
 
