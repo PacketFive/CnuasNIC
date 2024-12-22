@@ -71,4 +71,18 @@ static inline void cnuas_write(struct cnuas_adapter *adapter, u32 reg, u32 val)
 	writel(val, adapter->mmio + reg);
 }
 
+/*
+ * Inter-module glue between cnuas_net (datalink) and cnuas_ib
+ * (verbs).  cnuas_net owns the primary adapter and exposes a
+ * lookup hook; cnuas_ib calls it from .post_send to obtain the
+ * struct net_device it should hand the skb to via dev_queue_xmit().
+ *
+ * Returns the first registered cnuas adapter or NULL if no
+ * cnuas_net PCI device is currently bound.  Holding the returned
+ * pointer is safe for the duration of an .post_send call because
+ * the IB device is unregistered (which blocks new verbs ioctls)
+ * before cnuas_net::remove() unregisters the adapter.
+ */
+struct cnuas_adapter *cnuas_net_get_primary_adapter(void);
+
 #endif
