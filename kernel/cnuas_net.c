@@ -13,6 +13,30 @@ MODULE_AUTHOR("PacketFive / Project Cnuas");
 MODULE_DESCRIPTION("Cnuas RoCE-IB-vNIC network driver");
 MODULE_VERSION(CNUAS_DRV_VERSION);
 
+/*
+ * Primary-adapter registry.
+ *
+ * Cnuas is single-fabric in v1: every guest VM gets exactly one
+ * cnuas-vnic PCI device, and the IB driver (cnuas_ib.ko) needs a
+ * stable pointer to that adapter's net_device to put RoCEv2 frames
+ * onto the wire from .post_send.  We expose the binding through a
+ * tiny EXPORT_SYMBOL_GPL accessor rather than a notifier chain
+ * because there is at most one consumer.
+ *
+ * Lifecycle: assigned in cnuas_probe() under the rtnl-lock-free
+ * order constraint that PCI probe is already serialised by the PCI
+ * core; cleared in cnuas_remove() before the netdev is freed.
+ * The IB module is expected to unregister its verbs device (which
+ * blocks new ioctls) before this pointer disappears.
+ */
+static struct cnuas_adapter *cnuas_primary_adapter;
+
+struct cnuas_adapter *cnuas_net_get_primary_adapter(void)
+{
+	return READ_ONCE(cnuas_primary_adapter);
+}
+EXPORT_SYMBOL_GPL(cnuas_net_get_primary_adapter);
+
 static const struct pci_device_id cnuas_pci_ids[] = {
 	{ PCI_DEVICE(CNUAS_VENDOR_ID, CNUAS_DEVICE_ID) },
 	{ 0 },
@@ -347,6 +371,8 @@ static int cnuas_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	netif_carrier_off(netdev);
 
+	WRITE_ONCE(cnuas_primary_adapter, adapter);
+
 	dev_info(&pdev->dev, "Cnuas RoCE-IB-vNIC %pM\n", netdev->dev_addr);
 	return 0;
 
@@ -376,6 +402,9 @@ static void cnuas_remove(struct pci_dev *pdev)
 {
 	struct net_device *netdev = pci_get_drvdata(pdev);
 	struct cnuas_adapter *adapter = netdev_priv(netdev);
+
+	if (READ_ONCE(cnuas_primary_adapter) == adapter)
+		WRITE_ONCE(cnuas_primary_adapter, NULL);
 
 	unregister_netdev(netdev);
 	netif_napi_del(&adapter->napi);
