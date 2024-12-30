@@ -4,6 +4,7 @@
 #include <rdma/ib_verbs.h>
 #include <rdma/ib_user_verbs.h>
 #include <rdma/ib_pack.h>
+#include <linux/if_ether.h>
 
 #include "cnuas_net.h"
 
@@ -41,6 +42,23 @@ struct cnuas_ucontext {
 
 struct cnuas_pd {
 	struct ib_pd ibpd;
+};
+
+/*
+ * Address handle.  Captures the resolved L2 (MAC/LID) and, for
+ * RoCEv2, L3 (IPv4 mapped out of dgid.global.interface_id) state
+ * needed to push a frame onto the wire from .post_send.
+ */
+struct cnuas_ah {
+	struct ib_ah ibah;
+	enum rdma_ah_attr_type ah_type;
+	u8 dmac[ETH_ALEN];
+	__be32 dest_ip;		/* RoCEv2 only; 0 for IB-LRH */
+	u16 dlid;		/* IB only;     0 for RoCEv2 */
+	u8 sl;
+	u8 hop_limit;
+	u8 sgid_index;
+	u8 traffic_class;
 };
 
 struct cnuas_cqe {
@@ -83,10 +101,21 @@ struct cnuas_qp {
 	u32 qp_num;
 	enum cnuas_qp_state state;
 
+	/* Destination identity, latched at modify_qp(RTR). */
+	bool is_roce;		/* false = native IB-LRH framing  */
 	u16 dest_lid;
 	u32 dest_qp_num;
-	u8 dest_mac[6];
-	u32 dest_ip;
+	u8  dest_mac[ETH_ALEN];
+	__be32 dest_ip;
+	u8  sgid_index;
+	u8  traffic_class;
+	u8  hop_limit;
+	u8  sl;
+
+	/* Next outgoing PSN (24-bit, wraps).  Init from
+	 * attr->sq_psn at modify_qp(RTS).
+	 */
+	u32 next_psn;
 
 	enum ib_qp_type qp_type;
 };
@@ -128,6 +157,11 @@ static inline struct cnuas_mr *to_cnuas_mr(struct ib_mr *ibmr)
 static inline struct cnuas_ucontext *to_cnuas_ucontext(struct ib_ucontext *ibctx)
 {
 	return container_of(ibctx, struct cnuas_ucontext, ibucontext);
+}
+
+static inline struct cnuas_ah *to_cnuas_ah(struct ib_ah *ibah)
+{
+	return container_of(ibah, struct cnuas_ah, ibah);
 }
 
 #endif
