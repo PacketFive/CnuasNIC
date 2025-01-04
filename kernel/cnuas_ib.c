@@ -1,11 +1,20 @@
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/skbuff.h>
+#include <linux/if_ether.h>
+#include <linux/etherdevice.h>
+#include <linux/inetdevice.h>
+#include <linux/ip.h>
+#include <linux/udp.h>
+#include <net/ip.h>
 #include <rdma/ib_verbs.h>
 #include <rdma/ib_user_verbs.h>
 #include <rdma/ib_umem.h>
 #include <rdma/ib_mad.h>
+#include <rdma/ib_addr.h>
 
 #include "cnuas_ib.h"
+#include "cnuas_proto.h"
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("PacketFive / Project Cnuas");
@@ -248,11 +257,40 @@ static int cnuas_modify_qp(struct ib_qp *ibqp,
 			if (attr_mask & IB_QP_DEST_QPN)
 				qp->dest_qp_num = attr->dest_qp_num;
 			if (attr_mask & IB_QP_AV) {
-				qp->dest_lid = attr->ah_attr.ib.dlid;
+				const struct rdma_ah_attr *ah = &attr->ah_attr;
+				const struct ib_global_route *grh = &ah->grh;
+
+				qp->is_roce = (ah->type == RDMA_AH_ATTR_TYPE_ROCE);
+				qp->sl = ah->sl;
+				qp->sgid_index = grh->sgid_index;
+				qp->hop_limit = grh->hop_limit;
+				qp->traffic_class = grh->traffic_class;
+
+				if (qp->is_roce) {
+					memcpy(qp->dest_mac, ah->roce.dmac, ETH_ALEN);
+					/* For RoCEv2 over IPv4 the GID is
+					 * ::ffff:a.b.c.d.  Bytes 12..15 of
+					 * the dgid hold the IPv4 in network
+					 * order, so they ARE the __be32.
+					 */
+					memcpy(&qp->dest_ip, &grh->dgid.raw[12], 4);
+					qp->dest_lid = 0;
+				} else {
+					qp->dest_lid = ah->ib.dlid;
+					qp->dest_ip = 0;
+					memset(qp->dest_mac, 0, ETH_ALEN);
+				}
+			}
+			if (attr_mask & IB_QP_RQ_PSN) {
+				/* Receive-side PSN: we don't yet generate
+				 * ACKs, so just remember it.
+				 */
 			}
 			break;
 		case IB_QPS_RTS:
 			qp->state = CNUAS_QP_STATE_RTS;
+			if (attr_mask & IB_QP_SQ_PSN)
+				qp->next_psn = attr->sq_psn & 0xffffff;
 			break;
 		case IB_QPS_ERR:
 			qp->state = CNUAS_QP_STATE_ERROR;
@@ -270,18 +308,252 @@ static int cnuas_destroy_qp(struct ib_qp *ibqp, struct ib_udata *udata)
 	return 0;
 }
 
+/*
+ * Address Handle
+ *
+ * The kernel verbs core allocates the struct cnuas_ah backing
+ * store for us (because we INIT_RDMA_OBJ_SIZE() it below).  We
+ * just capture the destination L2/L3 state so .post_send on a UD
+ * QP can format the right frame.  RC QPs latch the same state in
+ * modify_qp(RTR); .create_ah is exercised by UD apps and some
+ * RDMA-CM consumers.
+ */
+static int cnuas_create_ah(struct ib_ah *ibah,
+			    struct rdma_ah_init_attr *init_attr,
+			    struct ib_udata *udata)
+{
+	struct cnuas_ah *ah = to_cnuas_ah(ibah);
+	const struct rdma_ah_attr *attr = init_attr->ah_attr;
+	const struct ib_global_route *grh = &attr->grh;
+
+	ah->ah_type = attr->type;
+	ah->sl = attr->sl;
+	ah->sgid_index = grh->sgid_index;
+	ah->hop_limit = grh->hop_limit;
+	ah->traffic_class = grh->traffic_class;
+
+	switch (attr->type) {
+	case RDMA_AH_ATTR_TYPE_ROCE:
+		memcpy(ah->dmac, attr->roce.dmac, ETH_ALEN);
+		memcpy(&ah->dest_ip, &grh->dgid.raw[12], 4);
+		ah->dlid = 0;
+		break;
+	case RDMA_AH_ATTR_TYPE_IB:
+		ah->dlid = attr->ib.dlid;
+		ah->dest_ip = 0;
+		memset(ah->dmac, 0, ETH_ALEN);
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	return 0;
+}
+
+static int cnuas_destroy_ah(struct ib_ah *ibah, u32 flags)
+{
+	return 0;
+}
+
+/*
+ * RoCEv2 TX path
+ *
+ * Build a complete Ethernet frame:
+ *
+ *   [eth 14] [ipv4 20] [udp 8] [bth 12] [payload] [icrc 4]
+ *
+ * - ICRC is left as zeros for Phase H1; nothing on the receive
+ *   side verifies it yet.  Phase H2 will compute it correctly.
+ * - We push the frame through the underlying cnuas_net netdev's
+ *   tx path via dev_queue_xmit() so the existing PCI MMIO doorbell
+ *   stays the single source of truth for ordering and stats.
+ */
+
+static __be32 cnuas_select_src_ip(struct net_device *netdev)
+{
+	struct in_device *in_dev;
+	struct in_ifaddr *ifa;
+	__be32 src = 0;
+
+	rcu_read_lock();
+	in_dev = __in_dev_get_rcu(netdev);
+	if (in_dev) {
+		ifa = rcu_dereference(in_dev->ifa_list);
+		if (ifa)
+			src = ifa->ifa_local;
+	}
+	rcu_read_unlock();
+	return src;
+}
+
+static u16 cnuas_udp_src_port(u32 src_qpn, u32 dest_qpn)
+{
+	/* IBA RoCEv2 Annex A17.4.5.2: source UDP port encodes flow
+	 * entropy.  We hash the local + remote QPN, then force the
+	 * port into the dynamic range [49152..65535] so any flow
+	 * hash on the wire keeps multipath links spread out.
+	 */
+	u32 h = (src_qpn * 2654435761u) ^ dest_qpn;
+
+	return (u16)(0xc000 | (h & 0x3fff));
+}
+
+static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
+				   struct cnuas_adapter *adapter,
+				   const struct ib_send_wr *wr,
+				   u8 opcode,
+				   struct sk_buff **out_skb)
+{
+	struct net_device *netdev = adapter->netdev;
+	struct sk_buff *skb;
+	struct ethhdr *eth;
+	struct iphdr *iph;
+	struct udphdr *udph;
+	struct cnuas_bth *bth;
+	u8 *payload;
+	u8 *icrc;
+	u32 payload_len = 0;
+	u32 frame_len;
+	__be32 src_ip;
+	int i;
+
+	for (i = 0; i < wr->num_sge; i++)
+		payload_len += wr->sg_list[i].length;
+
+	if (payload_len + ETH_HLEN + sizeof(*iph) + sizeof(*udph) +
+	    CNUAS_BTH_LEN + CNUAS_ICRC_LEN > CNUAS_MAX_FRAME)
+		return -EMSGSIZE;
+
+	src_ip = cnuas_select_src_ip(netdev);
+	if (!src_ip)
+		return -EADDRNOTAVAIL;
+
+	frame_len = ETH_HLEN + sizeof(*iph) + sizeof(*udph) +
+		    CNUAS_BTH_LEN + payload_len + CNUAS_ICRC_LEN;
+
+	skb = netdev_alloc_skb(netdev, frame_len + NET_IP_ALIGN);
+	if (!skb)
+		return -ENOMEM;
+
+	skb_reserve(skb, NET_IP_ALIGN);
+	skb->dev = netdev;
+	skb->protocol = htons(ETH_P_IP);
+
+	/* L2 */
+	eth = skb_put(skb, ETH_HLEN);
+	memcpy(eth->h_dest, qp->dest_mac, ETH_ALEN);
+	memcpy(eth->h_source, netdev->dev_addr, ETH_ALEN);
+	eth->h_proto = htons(ETH_P_IP);
+
+	/* L3 */
+	iph = skb_put(skb, sizeof(*iph));
+	memset(iph, 0, sizeof(*iph));
+	iph->version = 4;
+	iph->ihl = 5;
+	iph->tos = qp->traffic_class;
+	iph->tot_len = htons(sizeof(*iph) + sizeof(*udph) +
+			     CNUAS_BTH_LEN + payload_len + CNUAS_ICRC_LEN);
+	iph->id = 0;
+	iph->frag_off = htons(IP_DF);
+	iph->ttl = qp->hop_limit ?: 64;
+	iph->protocol = IPPROTO_UDP;
+	iph->saddr = src_ip;
+	iph->daddr = qp->dest_ip;
+	iph->check = ip_fast_csum((u8 *)iph, iph->ihl);
+
+	/* L4 */
+	udph = skb_put(skb, sizeof(*udph));
+	udph->source = htons(cnuas_udp_src_port(qp->qp_num, qp->dest_qp_num));
+	udph->dest = htons(CNUAS_ROCE_UDP_DPORT);
+	udph->len = htons(sizeof(*udph) + CNUAS_BTH_LEN +
+			  payload_len + CNUAS_ICRC_LEN);
+	udph->check = 0;	/* UDP-zero per RoCEv2 Annex; switch
+				 * does not validate.
+				 */
+
+	/* BTH */
+	bth = skb_put(skb, CNUAS_BTH_LEN);
+	cnuas_bth_init(bth);
+	bth->opcode = opcode;
+	cnuas_bth_set_dqpn(bth, qp->dest_qp_num);
+	cnuas_bth_set_psn(bth, qp->next_psn);
+	if (qp->qp_type == IB_QPT_RC)
+		cnuas_bth_set_ackreq(bth, true);
+
+	/* Payload — gather SGEs into one contiguous run. */
+	payload = skb_put(skb, payload_len);
+	for (i = 0; i < wr->num_sge; i++) {
+		void *src = (void *)(unsigned long)wr->sg_list[i].addr;
+
+		memcpy(payload, src, wr->sg_list[i].length);
+		payload += wr->sg_list[i].length;
+	}
+
+	/* ICRC — Phase H1 stubs as zeros.  Phase H2 will mask the
+	 * variable IPv4/UDP/BTH fields per IBA C9-78 and compute
+	 * crc32_le() over the remainder.
+	 */
+	icrc = skb_put(skb, CNUAS_ICRC_LEN);
+	memset(icrc, 0, CNUAS_ICRC_LEN);
+
+	*out_skb = skb;
+	return 0;
+}
+
+static u8 cnuas_opcode_for_send_wr(const struct ib_send_wr *wr,
+				    enum ib_qp_type qp_type)
+{
+	bool with_imm = wr->opcode == IB_WR_SEND_WITH_IMM;
+
+	switch (qp_type) {
+	case IB_QPT_RC:
+		switch (wr->opcode) {
+		case IB_WR_SEND:
+		case IB_WR_SEND_WITH_IMM:
+			return with_imm ? CNUAS_OP_RC_SEND_ONLY_IMM
+					: CNUAS_OP_RC_SEND_ONLY;
+		case IB_WR_RDMA_WRITE:
+		case IB_WR_RDMA_WRITE_WITH_IMM:
+			return (wr->opcode == IB_WR_RDMA_WRITE_WITH_IMM)
+				? CNUAS_OP_RC_RDMA_WRITE_ONLY_IMM
+				: CNUAS_OP_RC_RDMA_WRITE_ONLY;
+		case IB_WR_RDMA_READ:
+			return CNUAS_OP_RC_RDMA_READ_REQ;
+		default:
+			return 0xff;
+		}
+	case IB_QPT_UD:
+		return with_imm ? CNUAS_OP_UD_SEND_ONLY_IMM
+				: CNUAS_OP_UD_SEND_ONLY;
+	default:
+		return 0xff;
+	}
+}
+
 static int cnuas_post_send(struct ib_qp *ibqp,
 			    const struct ib_send_wr *wr,
 			    const struct ib_send_wr **bad_wr)
 {
 	struct cnuas_qp *qp = to_cnuas_qp(ibqp);
-	struct cnuas_dev *dev = qp->dev;
-	struct cnuas_adapter *adapter = dev->adapter;
+	struct cnuas_adapter *adapter;
+	struct net_device *netdev;
 	unsigned long flags;
+	int ret = 0;
 
 	if (qp->state != CNUAS_QP_STATE_RTS) {
 		*bad_wr = wr;
 		return -EINVAL;
+	}
+
+	adapter = cnuas_net_get_primary_adapter();
+	if (!adapter) {
+		*bad_wr = wr;
+		return -ENETDOWN;
+	}
+	netdev = adapter->netdev;
+
+	if (!netif_running(netdev)) {
+		*bad_wr = wr;
+		return -ENETDOWN;
 	}
 
 	spin_lock_irqsave(&qp->sq_lock, flags);
@@ -289,35 +561,55 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 	while (wr) {
 		struct sk_buff *skb;
 		u32 payload_len = 0;
+		u8 opcode;
 		int i;
+
+		if (!qp->is_roce) {
+			/* IB-LRH framing not implemented in Phase H1. */
+			ret = -EOPNOTSUPP;
+			*bad_wr = wr;
+			break;
+		}
+
+		opcode = cnuas_opcode_for_send_wr(wr, qp->qp_type);
+		if (opcode == 0xff) {
+			ret = -EOPNOTSUPP;
+			*bad_wr = wr;
+			break;
+		}
 
 		for (i = 0; i < wr->num_sge; i++)
 			payload_len += wr->sg_list[i].length;
 
-		skb = netdev_alloc_skb(adapter->netdev, payload_len + 64);
-		if (!skb) {
+		ret = cnuas_build_rocev2_skb(qp, adapter, wr, opcode, &skb);
+		if (ret) {
 			*bad_wr = wr;
-			spin_unlock_irqrestore(&qp->sq_lock, flags);
-			return -ENOMEM;
+			break;
 		}
 
-		skb_reserve(skb, 64);
-
-		for (i = 0; i < wr->num_sge; i++) {
-			void *src = (void *)(unsigned long)wr->sg_list[i].addr;
-			skb_put_data(skb, src, wr->sg_list[i].length);
+		ret = dev_queue_xmit(skb);
+		if (ret < 0) {
+			/* dev_queue_xmit consumed the skb on failure */
+			*bad_wr = wr;
+			break;
 		}
+		ret = 0;
 
-		dev_queue_xmit(skb);
-
+		/* Phase H1 generates the completion synchronously.
+		 * Phase H2 will defer it to a real TX-complete
+		 * callback from cnuas_net so ordering with RX
+		 * stays correct under retransmits.
+		 */
 		cnuas_cq_add_entry(qp->send_cq, qp->qp_num, wr->wr_id,
-				    payload_len, IB_WC_SUCCESS, IB_WC_SEND);
+				    payload_len, IB_WC_SUCCESS,
+				    IB_WC_SEND);
 
+		qp->next_psn = (qp->next_psn + 1) & 0xffffff;
 		wr = wr->next;
 	}
 
 	spin_unlock_irqrestore(&qp->sq_lock, flags);
-	return 0;
+	return ret;
 }
 
 static int cnuas_post_recv(struct ib_qp *ibqp,
@@ -397,6 +689,9 @@ static const struct ib_device_ops cnuas_ib_ops = {
 	.alloc_pd = cnuas_alloc_pd,
 	.dealloc_pd = cnuas_dealloc_pd,
 
+	.create_ah = cnuas_create_ah,
+	.destroy_ah = cnuas_destroy_ah,
+
 	.create_qp = cnuas_create_qp,
 	.modify_qp = cnuas_modify_qp,
 	.destroy_qp = cnuas_destroy_qp,
@@ -414,6 +709,7 @@ static const struct ib_device_ops cnuas_ib_ops = {
 
 	INIT_RDMA_OBJ_SIZE(ib_ucontext, cnuas_ucontext, ibucontext),
 	INIT_RDMA_OBJ_SIZE(ib_pd, cnuas_pd, ibpd),
+	INIT_RDMA_OBJ_SIZE(ib_ah, cnuas_ah, ibah),
 	INIT_RDMA_OBJ_SIZE(ib_cq, cnuas_cq, ibcq),
 	INIT_RDMA_OBJ_SIZE(ib_qp, cnuas_qp, ibqp),
 };
@@ -454,7 +750,11 @@ static int __init cnuas_ib_init(void)
 	}
 
 	cnuas_dev_instance = dev;
-	pr_info("cnuas_ib: registered IB device\n");
+	dev->adapter = cnuas_net_get_primary_adapter();
+	if (dev->adapter)
+		dev->netdev = dev->adapter->netdev;
+	pr_info("cnuas_ib: registered IB device (netdev=%s)\n",
+		dev->netdev ? dev->netdev->name : "<deferred>");
 
 	return 0;
 }
