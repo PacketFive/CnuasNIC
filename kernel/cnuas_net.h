@@ -3,6 +3,7 @@
 
 #include <linux/types.h>
 #include <linux/netdevice.h>
+#include <linux/notifier.h>
 #include <linux/pci.h>
 
 #define CNUAS_VENDOR_ID     0x1AF4
@@ -84,5 +85,39 @@ static inline void cnuas_write(struct cnuas_adapter *adapter, u32 reg, u32 val)
  * before cnuas_net::remove() unregisters the adapter.
  */
 struct cnuas_adapter *cnuas_net_get_primary_adapter(void);
+
+/*
+ * Receive-side dispatch.
+ *
+ * cnuas_net classifies each inbound frame in its NAPI poll and
+ * invokes an atomic_notifier_chain so multiple consumers can
+ * react to the same flow of frames.  Today the only subscriber is
+ * cnuas_ib (claiming RoCEv2 frames on UDP/4791); future consumers
+ * (telemetry, capture, secondary transports) plug in the same way.
+ *
+ * Subscribers register a notifier_block whose notifier_call
+ * receives:
+ *
+ *   - val:    unused (pass 0)
+ *   - v:      pointer to struct cnuas_rx_event
+ *
+ * The handler returns NOTIFY_STOP if it consumed the skb (in
+ * which case it MUST set event->consumed = 1 and is responsible
+ * for the skb's lifetime); NOTIFY_DONE / NOTIFY_OK otherwise.
+ * Subscribers MUST NOT free the skb themselves on the
+ * NOTIFY_DONE path -- the netdev's NAPI loop owns it.
+ *
+ * The handler runs in NAPI / softirq context: keep it short, no
+ * sleeping, no GFP_KERNEL allocations.
+ */
+struct cnuas_rx_event {
+	struct sk_buff *skb;	/* skb at L2 head when handed off       */
+	u8  l3_proto;		/* IPPROTO_UDP / IPPROTO_TCP / 0        */
+	__be16 l4_dport_be;	/* network-order; valid if l3_proto !=0 */
+	u32 consumed:1;
+};
+
+int cnuas_net_rx_register(struct notifier_block *nb);
+int cnuas_net_rx_unregister(struct notifier_block *nb);
 
 #endif

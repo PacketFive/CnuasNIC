@@ -5,6 +5,10 @@
 #include <linux/ethtool.h>
 #include <linux/interrupt.h>
 #include <linux/dma-mapping.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/udp.h>
+#include <linux/tcp.h>
 
 #include "cnuas_net.h"
 
@@ -36,6 +40,77 @@ struct cnuas_adapter *cnuas_net_get_primary_adapter(void)
 	return READ_ONCE(cnuas_primary_adapter);
 }
 EXPORT_SYMBOL_GPL(cnuas_net_get_primary_adapter);
+
+/*
+ * RX dispatch chain.  Plural consumers register a notifier_block
+ * here; cnuas_poll() classifies each inbound frame once and
+ * invokes the chain in atomic_notifier order (LIFO).  Today the
+ * only registered subscriber is cnuas_ib (claiming RoCEv2);
+ * telemetry / capture / future transports plug in identically.
+ */
+static ATOMIC_NOTIFIER_HEAD(cnuas_rx_chain);
+
+int cnuas_net_rx_register(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_register(&cnuas_rx_chain, nb);
+}
+EXPORT_SYMBOL_GPL(cnuas_net_rx_register);
+
+int cnuas_net_rx_unregister(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_unregister(&cnuas_rx_chain, nb);
+}
+EXPORT_SYMBOL_GPL(cnuas_net_rx_unregister);
+
+/*
+ * Classify @skb at L3/L4 just deep enough that subscribers can
+ * filter by (proto, dport) without re-parsing.  Touches packet
+ * data only via skb->data; safe because cnuas_poll() owns the
+ * skb at this point.
+ */
+static void cnuas_rx_classify(const struct sk_buff *skb,
+			       struct cnuas_rx_event *ev)
+{
+	const struct ethhdr *eth;
+	const struct iphdr *iph;
+	const struct udphdr *udph;
+	const struct tcphdr *tcph;
+	__be16 etype;
+
+	ev->l3_proto = 0;
+	ev->l4_dport_be = 0;
+
+	if (skb->len < ETH_HLEN)
+		return;
+
+	eth = (const struct ethhdr *)skb->data;
+	etype = eth->h_proto;
+	if (etype != htons(ETH_P_IP))
+		return;
+
+	if (skb->len < ETH_HLEN + sizeof(*iph))
+		return;
+	iph = (const struct iphdr *)(skb->data + ETH_HLEN);
+	if (iph->version != 4 || iph->ihl < 5)
+		return;
+	ev->l3_proto = iph->protocol;
+
+	if (iph->protocol == IPPROTO_UDP) {
+		size_t l4 = ETH_HLEN + ((size_t)iph->ihl) * 4;
+
+		if (skb->len < l4 + sizeof(*udph))
+			return;
+		udph = (const struct udphdr *)(skb->data + l4);
+		ev->l4_dport_be = udph->dest;
+	} else if (iph->protocol == IPPROTO_TCP) {
+		size_t l4 = ETH_HLEN + ((size_t)iph->ihl) * 4;
+
+		if (skb->len < l4 + sizeof(*tcph))
+			return;
+		tcph = (const struct tcphdr *)(skb->data + l4);
+		ev->l4_dport_be = tcph->dest;
+	}
+}
 
 static const struct pci_device_id cnuas_pci_ids[] = {
 	{ PCI_DEVICE(CNUAS_VENDOR_ID, CNUAS_DEVICE_ID) },
@@ -100,6 +175,28 @@ static int cnuas_poll(struct napi_struct *napi, int budget)
 		}
 
 		memcpy(skb_put(skb, len), adapter->rx_buf, len);
+
+		/* Pre-Linux-IP-stack hand-off: subscribers (cnuas_ib
+		 * etc.) may claim this skb based on the classified
+		 * tuple.  Returning NOTIFY_STOP with consumed=1 means
+		 * the subscriber owns the skb from here on.
+		 */
+		{
+			struct cnuas_rx_event ev = { .skb = skb };
+			int rc;
+
+			cnuas_rx_classify(skb, &ev);
+			rc = atomic_notifier_call_chain(&cnuas_rx_chain, 0,
+							&ev);
+			if ((rc & NOTIFY_STOP_MASK) && ev.consumed) {
+				adapter->rx_packets++;
+				adapter->rx_bytes += len;
+				cnuas_write(adapter, REG_RX_STATUS, 0);
+				work_done++;
+				continue;
+			}
+		}
+
 		skb->protocol = eth_type_trans(skb, netdev);
 
 		napi_gro_receive(napi, skb);
