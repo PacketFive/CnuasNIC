@@ -5,11 +5,14 @@
 #include <rdma/ib_user_verbs.h>
 #include <rdma/ib_pack.h>
 #include <linux/if_ether.h>
+#include <linux/list.h>
+#include <linux/hash.h>
+#include <linux/xarray.h>
 
 #include "cnuas_net.h"
 
 #define CNUAS_IB_DRV_NAME    "cnuas_ib"
-#define CNUAS_IB_DRV_VERSION "0.1.0"
+#define CNUAS_IB_DRV_VERSION "0.2.0"
 #define CNUAS_ABI_VERSION    1
 
 #define CNUAS_MAX_QP         256
@@ -21,6 +24,20 @@
 #define CNUAS_MAX_SGE        16
 #define CNUAS_MAX_INLINE     256
 
+/*
+ * QP lookup table for the RoCEv2 RX path.
+ *
+ * Number of buckets is a power of two so qp_num & (N-1) is the
+ * hash; sized to CNUAS_MAX_QP so load factor is at most 1.0 and
+ * collisions are rare in practice.  Readers in the RX notifier
+ * walk the bucket under rcu_read_lock(); writers (create/destroy
+ * QP) hold dev->qp_lock and use hlist_add_head_rcu /
+ * hlist_del_rcu.
+ */
+#define CNUAS_QP_HASH_BITS   8
+#define CNUAS_QP_HASH_SIZE   (1u << CNUAS_QP_HASH_BITS)
+#define CNUAS_QP_HASH_MASK   (CNUAS_QP_HASH_SIZE - 1)
+
 struct cnuas_dev {
 	struct ib_device ibdev;
 	struct cnuas_adapter *adapter;
@@ -30,8 +47,20 @@ struct cnuas_dev {
 	union ib_gid gid;
 	u64 node_guid;
 
+	/* qp_lock guards next_qp_num + writes to qp_hash[].  Readers
+	 * (the RX notifier) walk qp_hash[] under rcu_read_lock() only.
+	 */
 	spinlock_t qp_lock;
 	u32 next_qp_num;
+	struct hlist_head qp_hash[CNUAS_QP_HASH_SIZE];
+
+	/* MR lookup by lkey.  The reg_user_mr op allocates a 32-bit
+	 * index from this xarray and stores it in mr->lkey, so the
+	 * RX path can resolve sge->lkey -> struct cnuas_mr * in
+	 * O(log n) without ever casting a kernel pointer through a
+	 * u32.
+	 */
+	struct xarray mr_xa;
 
 	spinlock_t cq_lock;
 };
@@ -89,6 +118,21 @@ enum cnuas_qp_state {
 	CNUAS_QP_STATE_ERROR,
 };
 
+/*
+ * Receive Work Queue Entry.  Pins one user buffer (described by
+ * a sub-range of an MR's ib_umem) plus the wr_id reported back in
+ * the completion.  Phase H2 supports exactly one SGE per WQE; the
+ * vast majority of consumers (rxe, libibverbs samples, perftest)
+ * fit in that envelope.  Phase H3 will widen this if needed.
+ */
+struct cnuas_recv_wqe {
+	u64 wr_id;
+	struct ib_umem *umem;	/* shared with the MR, not owned */
+	u64 mr_offset;		/* offset into umem in bytes      */
+	u32 length;
+	u8  used;
+};
+
 struct cnuas_qp {
 	struct ib_qp ibqp;
 	struct cnuas_dev *dev;
@@ -116,6 +160,25 @@ struct cnuas_qp {
 	 * attr->sq_psn at modify_qp(RTS).
 	 */
 	u32 next_psn;
+
+	/* Expected next inbound PSN.  Seeded from attr->rq_psn at
+	 * RTR; advanced by the RX path on every accepted frame.
+	 */
+	u32 expected_psn;
+
+	/* Receive ring.  Allocated at create_qp from
+	 * attr->cap.max_recv_wr (rounded up to power of two), filled
+	 * by post_recv, drained by the RX notifier.
+	 */
+	struct cnuas_recv_wqe *recv_ring;
+	u32 recv_ring_size;	/* power of two, 0 if not allocated */
+	u32 recv_head;		/* RX consumer  */
+	u32 recv_tail;		/* post_recv producer  */
+
+	/* RCU-protected hash table linkage; readers in the RX
+	 * notifier walk the bucket without taking any per-QP lock.
+	 */
+	struct hlist_node hash_node;
 
 	enum ib_qp_type qp_type;
 };
