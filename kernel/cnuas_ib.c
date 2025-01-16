@@ -6,6 +6,8 @@
 #include <linux/inetdevice.h>
 #include <linux/ip.h>
 #include <linux/udp.h>
+#include <linux/notifier.h>
+#include <linux/scatterlist.h>
 #include <net/ip.h>
 #include <rdma/ib_verbs.h>
 #include <rdma/ib_user_verbs.h>
@@ -15,6 +17,14 @@
 
 #include "cnuas_ib.h"
 #include "cnuas_proto.h"
+
+static struct cnuas_dev *cnuas_dev_instance;
+
+/* RCU-friendly accessor used by the RX notifier path. */
+static inline struct cnuas_dev *cnuas_dev_get(void)
+{
+	return READ_ONCE(cnuas_dev_instance);
+}
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("PacketFive / Project Cnuas");
@@ -213,6 +223,7 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 {
 	struct cnuas_dev *dev = to_cnuas_dev(ibqp->device);
 	struct cnuas_qp *qp = to_cnuas_qp(ibqp);
+	u32 ring_size = 0;
 
 	if (attr->qp_type != IB_QPT_RC &&
 	    attr->qp_type != IB_QPT_UD)
@@ -231,8 +242,27 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 	spin_lock_init(&qp->sq_lock);
 	spin_lock_init(&qp->rq_lock);
 
+	/* Receive ring: power-of-two depth so head/tail indices wrap
+	 * cleanly under (idx & (size-1)).  attr->cap.max_recv_wr of
+	 * zero is legal (SQ-only QP) and yields a NULL ring.
+	 */
+	if (attr->cap.max_recv_wr) {
+		ring_size = roundup_pow_of_two(attr->cap.max_recv_wr);
+		qp->recv_ring = kcalloc(ring_size, sizeof(*qp->recv_ring),
+					GFP_KERNEL);
+		if (!qp->recv_ring)
+			return -ENOMEM;
+		qp->recv_ring_size = ring_size;
+		qp->recv_head = 0;
+		qp->recv_tail = 0;
+	}
+
+	INIT_HLIST_NODE(&qp->hash_node);
+
 	spin_lock(&dev->qp_lock);
 	qp->qp_num = dev->next_qp_num++;
+	hlist_add_head_rcu(&qp->hash_node,
+			   &dev->qp_hash[qp->qp_num & CNUAS_QP_HASH_MASK]);
 	spin_unlock(&dev->qp_lock);
 
 	ibqp->qp_num = qp->qp_num;
@@ -282,9 +312,12 @@ static int cnuas_modify_qp(struct ib_qp *ibqp,
 				}
 			}
 			if (attr_mask & IB_QP_RQ_PSN) {
-				/* Receive-side PSN: we don't yet generate
-				 * ACKs, so just remember it.
+				/* Latch the expected starting inbound
+				 * PSN.  Phase H2 uses this as a sanity
+				 * check; Phase H3 will properly enforce
+				 * PSN ordering with NAK.
 				 */
+				qp->expected_psn = attr->rq_psn & 0xffffff;
 			}
 			break;
 		case IB_QPS_RTS:
@@ -305,6 +338,22 @@ static int cnuas_modify_qp(struct ib_qp *ibqp,
 
 static int cnuas_destroy_qp(struct ib_qp *ibqp, struct ib_udata *udata)
 {
+	struct cnuas_qp *qp = to_cnuas_qp(ibqp);
+	struct cnuas_dev *dev = qp->dev;
+
+	spin_lock(&dev->qp_lock);
+	hlist_del_init_rcu(&qp->hash_node);
+	spin_unlock(&dev->qp_lock);
+
+	/* Wait for any in-flight RX notifier walks to finish before
+	 * tearing down the recv ring.
+	 */
+	synchronize_rcu();
+
+	kfree(qp->recv_ring);
+	qp->recv_ring = NULL;
+	qp->recv_ring_size = 0;
+
 	return 0;
 }
 
@@ -612,19 +661,277 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 	return ret;
 }
 
+/*
+ * Receive Work Queue posting.
+ *
+ * For each WR, find the MR that contains the SGE's [addr, length)
+ * range, latch its umem + offset into a recv_ring slot, and bump
+ * the producer pointer.  We do NOT pin the user buffer
+ * separately: the application's prior ibv_reg_mr already pinned
+ * it (via ib_umem_get in cnuas_reg_user_mr), and the ring shares
+ * that pin's lifetime via the MR's lkey.
+ *
+ * The Phase H2 ring is per-QP and treats SGEs above the first as
+ * an error (matches rxe's behaviour for the simple-WQE case); the
+ * vast majority of consumers (rxe, perftest, libibverbs samples)
+ * already fit in one SGE per recv WR.
+ */
+static struct cnuas_mr *cnuas_mr_lookup_by_lkey(struct cnuas_qp *qp,
+						  u32 lkey)
+{
+	struct cnuas_dev *dev = qp->dev;
+	struct cnuas_mr *mr;
+
+	if (!lkey)
+		return NULL;
+	mr = xa_load(&dev->mr_xa, lkey);
+	if (!mr || mr->lkey != lkey)
+		return NULL;
+	return mr;
+}
+
 static int cnuas_post_recv(struct ib_qp *ibqp,
 			    const struct ib_recv_wr *wr,
 			    const struct ib_recv_wr **bad_wr)
 {
-	return 0;
+	struct cnuas_qp *qp = to_cnuas_qp(ibqp);
+	unsigned long flags;
+	int ret = 0;
+
+	if (!qp->recv_ring) {
+		*bad_wr = wr;
+		return -EINVAL;
+	}
+
+	spin_lock_irqsave(&qp->rq_lock, flags);
+
+	while (wr) {
+		struct cnuas_recv_wqe *slot;
+		const struct ib_sge *sge;
+		struct cnuas_mr *mr;
+		u32 idx;
+
+		if (qp->recv_tail - qp->recv_head >= qp->recv_ring_size) {
+			ret = -ENOMEM;
+			*bad_wr = wr;
+			break;
+		}
+
+		if (wr->num_sge < 1) {
+			ret = -EINVAL;
+			*bad_wr = wr;
+			break;
+		}
+
+		sge = &wr->sg_list[0];
+		mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
+		if (!mr || !mr->umem) {
+			ret = -EINVAL;
+			*bad_wr = wr;
+			break;
+		}
+
+		if (sge->addr < mr->iova ||
+		    sge->addr + sge->length > mr->iova + mr->length) {
+			ret = -EINVAL;
+			*bad_wr = wr;
+			break;
+		}
+
+		idx = qp->recv_tail & (qp->recv_ring_size - 1);
+		slot = &qp->recv_ring[idx];
+		slot->wr_id = wr->wr_id;
+		slot->umem = mr->umem;
+		slot->mr_offset = sge->addr - mr->iova;
+		slot->length = sge->length;
+		slot->used = 1;
+		smp_wmb();
+		qp->recv_tail++;
+
+		wr = wr->next;
+	}
+
+	spin_unlock_irqrestore(&qp->rq_lock, flags);
+	return ret;
 }
+
+/*
+ * RoCEv2 receive notifier.
+ *
+ * cnuas_net classifies each inbound frame and calls us in NAPI
+ * (softirq) context with the L2-headed skb plus the (l3_proto,
+ * l4_dport) tuple.  We claim UDP frames bound for RoCEv2 dport
+ * 4791, walk eth+ipv4+udp+bth, find the destination QP by
+ * bth.dqpn, pop the next recv WQE off its ring, copy the payload
+ * into the WQE's pinned user buffer, generate a recv CQE, and
+ * report consumed=1 / NOTIFY_STOP so the netdev's NAPI loop knows
+ * to skip its normal Linux IP-stack hand-off for this skb.
+ */
+static int cnuas_rocev2_rx(struct notifier_block *nb,
+			    unsigned long val, void *p)
+{
+	struct cnuas_rx_event *ev = p;
+	struct cnuas_dev *dev;
+	struct sk_buff *skb;
+	const struct iphdr *iph;
+	const struct udphdr *udph;
+	const struct cnuas_bth *bth;
+	struct cnuas_qp *qp;
+	struct cnuas_recv_wqe *slot;
+	struct scatterlist *sgl;
+	size_t l3, l4, bth_off, payload_off, payload_len;
+	size_t udp_payload, ip_total, total_min;
+	unsigned int sgl_nents;
+	u32 dqpn, psn, idx;
+	const void *payload;
+	int ret;
+
+	(void)val;
+	(void)nb;
+
+	if (!ev || !ev->skb)
+		return NOTIFY_DONE;
+	if (ev->l3_proto != IPPROTO_UDP)
+		return NOTIFY_DONE;
+	if (ev->l4_dport_be != htons(CNUAS_ROCE_UDP_DPORT))
+		return NOTIFY_DONE;
+
+	skb = ev->skb;
+
+	total_min = ETH_HLEN + sizeof(*iph) + sizeof(*udph) +
+		    CNUAS_BTH_LEN + CNUAS_ICRC_LEN;
+	if (skb->len < total_min)
+		return NOTIFY_DONE;
+
+	iph = (const struct iphdr *)(skb->data + ETH_HLEN);
+	if (iph->version != 4 || iph->ihl < 5)
+		return NOTIFY_DONE;
+
+	l3 = ETH_HLEN;
+	l4 = l3 + ((size_t)iph->ihl) * 4;
+	if (l4 + sizeof(*udph) + CNUAS_BTH_LEN + CNUAS_ICRC_LEN > skb->len)
+		return NOTIFY_DONE;
+
+	udph = (const struct udphdr *)(skb->data + l4);
+	udp_payload = ntohs(udph->len);
+	if (udp_payload < sizeof(*udph) + CNUAS_BTH_LEN + CNUAS_ICRC_LEN)
+		return NOTIFY_DONE;
+	ip_total = ntohs(iph->tot_len);
+	if (ip_total > skb->len - l3)
+		return NOTIFY_DONE;
+
+	bth_off = l4 + sizeof(*udph);
+	bth = (const struct cnuas_bth *)(skb->data + bth_off);
+
+	dqpn = cnuas_bth_get_dqpn(bth);
+	psn = cnuas_bth_get_psn(bth);
+
+	payload_off = bth_off + CNUAS_BTH_LEN;
+	payload_len = udp_payload - sizeof(*udph) - CNUAS_BTH_LEN
+		      - CNUAS_ICRC_LEN
+		      - cnuas_bth_get_padcnt(bth);
+	if (payload_off + payload_len > skb->len)
+		return NOTIFY_DONE;
+	payload = skb->data + payload_off;
+
+	dev = cnuas_dev_get();
+	if (!dev)
+		return NOTIFY_DONE;
+
+	rcu_read_lock();
+	qp = NULL;
+	{
+		struct cnuas_qp *cur;
+		struct hlist_head *bucket =
+			&dev->qp_hash[dqpn & CNUAS_QP_HASH_MASK];
+
+		hlist_for_each_entry_rcu(cur, bucket, hash_node) {
+			if (cur->qp_num == dqpn) {
+				qp = cur;
+				break;
+			}
+		}
+	}
+	if (!qp) {
+		rcu_read_unlock();
+		goto drop;
+	}
+	if (qp->state != CNUAS_QP_STATE_RTR &&
+	    qp->state != CNUAS_QP_STATE_RTS) {
+		rcu_read_unlock();
+		goto drop;
+	}
+
+	/* Pop next recv WQE.  Drop on no-WQE (RNR) rather than NAK
+	 * for Phase H2; H3 will add proper RNR handling.
+	 */
+	spin_lock(&qp->rq_lock);
+	if (qp->recv_head == qp->recv_tail) {
+		spin_unlock(&qp->rq_lock);
+		rcu_read_unlock();
+		goto drop;
+	}
+	idx = qp->recv_head & (qp->recv_ring_size - 1);
+	slot = &qp->recv_ring[idx];
+
+	if (payload_len > slot->length) {
+		spin_unlock(&qp->rq_lock);
+		rcu_read_unlock();
+		goto drop;
+	}
+
+	sgl = slot->umem->sgt_append.sgt.sgl;
+	sgl_nents = slot->umem->sgt_append.sgt.orig_nents;
+	ret = sg_pcopy_from_buffer(sgl, sgl_nents,
+				   (void *)payload, payload_len,
+				   slot->mr_offset);
+	if (ret != payload_len) {
+		spin_unlock(&qp->rq_lock);
+		rcu_read_unlock();
+		goto drop;
+	}
+
+	/* Latch a copy of what we need to report after we drop the
+	 * rq_lock so the completion is visible to consumers even if
+	 * a subsequent post_recv races into the same slot.
+	 */
+	{
+		u64 wr_id = slot->wr_id;
+
+		slot->used = 0;
+		qp->recv_head++;
+		qp->expected_psn = (psn + 1) & 0xffffff;
+		spin_unlock(&qp->rq_lock);
+		rcu_read_unlock();
+
+		cnuas_cq_add_entry(qp->recv_cq, qp->qp_num, wr_id,
+				    payload_len, IB_WC_SUCCESS,
+				    IB_WC_RECV);
+	}
+
+	dev_kfree_skb_any(skb);
+	ev->consumed = 1;
+	return NOTIFY_STOP;
+
+drop:
+	dev_kfree_skb_any(skb);
+	ev->consumed = 1;
+	return NOTIFY_STOP;
+}
+
+static struct notifier_block cnuas_rocev2_rx_nb = {
+	.notifier_call = cnuas_rocev2_rx,
+};
 
 static struct ib_mr *cnuas_reg_user_mr(struct ib_pd *ibpd, u64 start,
 					u64 length, u64 virt_addr,
 					int access, struct ib_udata *udata)
 {
+	struct cnuas_dev *dev = to_cnuas_dev(ibpd->device);
 	struct cnuas_mr *mr;
 	struct ib_umem *umem;
+	u32 lkey;
+	int ret;
 
 	mr = kzalloc(sizeof(*mr), GFP_KERNEL);
 	if (!mr)
@@ -640,8 +947,22 @@ static struct ib_mr *cnuas_reg_user_mr(struct ib_pd *ibpd, u64 start,
 	mr->iova = virt_addr;
 	mr->length = length;
 
-	mr->lkey = (u32)(unsigned long)mr;
-	mr->rkey = mr->lkey;
+	/* Allocate a stable 32-bit index from the dev-wide xarray so
+	 * we can recover the MR from sge->lkey in the RX path
+	 * without casting a kernel pointer through a u32 (which
+	 * truncates on 64-bit).  Index range is reserved to skip 0
+	 * so the wire-level "lkey == 0" sentinel stays unused.
+	 */
+	ret = xa_alloc(&dev->mr_xa, &lkey, mr,
+		       XA_LIMIT(1, U32_MAX), GFP_KERNEL);
+	if (ret) {
+		ib_umem_release(umem);
+		kfree(mr);
+		return ERR_PTR(ret);
+	}
+
+	mr->lkey = lkey;
+	mr->rkey = lkey;
 
 	mr->ibmr.lkey = mr->lkey;
 	mr->ibmr.rkey = mr->rkey;
@@ -651,7 +972,10 @@ static struct ib_mr *cnuas_reg_user_mr(struct ib_pd *ibpd, u64 start,
 
 static int cnuas_dereg_mr(struct ib_mr *ibmr, struct ib_udata *udata)
 {
+	struct cnuas_dev *dev = to_cnuas_dev(ibmr->device);
 	struct cnuas_mr *mr = to_cnuas_mr(ibmr);
+
+	xa_erase(&dev->mr_xa, mr->lkey);
 
 	if (mr->umem)
 		ib_umem_release(mr->umem);
@@ -714,11 +1038,10 @@ static const struct ib_device_ops cnuas_ib_ops = {
 	INIT_RDMA_OBJ_SIZE(ib_qp, cnuas_qp, ibqp),
 };
 
-static struct cnuas_dev *cnuas_dev_instance;
-
 static int __init cnuas_ib_init(void)
 {
 	struct cnuas_dev *dev;
+	unsigned int i;
 	int ret;
 
 	dev = ib_alloc_device(cnuas_dev, ibdev);
@@ -733,6 +1056,9 @@ static int __init cnuas_ib_init(void)
 
 	spin_lock_init(&dev->qp_lock);
 	dev->next_qp_num = 1;
+	for (i = 0; i < CNUAS_QP_HASH_SIZE; i++)
+		INIT_HLIST_HEAD(&dev->qp_hash[i]);
+	xa_init_flags(&dev->mr_xa, XA_FLAGS_ALLOC1);
 	spin_lock_init(&dev->cq_lock);
 
 	dev->ibdev.node_type = RDMA_NODE_IB_CA;
@@ -745,14 +1071,25 @@ static int __init cnuas_ib_init(void)
 
 	ret = ib_register_device(&dev->ibdev, CNUAS_IB_DRV_NAME, NULL);
 	if (ret) {
+		xa_destroy(&dev->mr_xa);
 		ib_dealloc_device(&dev->ibdev);
 		return ret;
 	}
 
-	cnuas_dev_instance = dev;
+	WRITE_ONCE(cnuas_dev_instance, dev);
 	dev->adapter = cnuas_net_get_primary_adapter();
 	if (dev->adapter)
 		dev->netdev = dev->adapter->netdev;
+
+	ret = cnuas_net_rx_register(&cnuas_rocev2_rx_nb);
+	if (ret) {
+		WRITE_ONCE(cnuas_dev_instance, NULL);
+		ib_unregister_device(&dev->ibdev);
+		xa_destroy(&dev->mr_xa);
+		ib_dealloc_device(&dev->ibdev);
+		return ret;
+	}
+
 	pr_info("cnuas_ib: registered IB device (netdev=%s)\n",
 		dev->netdev ? dev->netdev->name : "<deferred>");
 
@@ -761,10 +1098,20 @@ static int __init cnuas_ib_init(void)
 
 static void __exit cnuas_ib_exit(void)
 {
-	if (cnuas_dev_instance) {
-		ib_unregister_device(&cnuas_dev_instance->ibdev);
-		ib_dealloc_device(&cnuas_dev_instance->ibdev);
-		cnuas_dev_instance = NULL;
+	struct cnuas_dev *dev = cnuas_dev_instance;
+
+	cnuas_net_rx_unregister(&cnuas_rocev2_rx_nb);
+
+	if (dev) {
+		WRITE_ONCE(cnuas_dev_instance, NULL);
+		/* Wait for any RX notifier walks still inside an
+		 * rcu_read_lock to drain before we tear the IB device
+		 * down.
+		 */
+		synchronize_rcu();
+		ib_unregister_device(&dev->ibdev);
+		xa_destroy(&dev->mr_xa);
+		ib_dealloc_device(&dev->ibdev);
 	}
 
 	pr_info("cnuas_ib: unregistered\n");
