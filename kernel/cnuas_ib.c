@@ -1067,6 +1067,20 @@ static int __init cnuas_ib_init(void)
 	dev->ibdev.node_guid = cpu_to_be64(dev->node_guid);
 	dev->ibdev.dev.parent = NULL;
 
+	/*
+	 * Modern uverbs disables every write-style command whose bit
+	 * isn't set in uverbs_cmd_mask; the in-kernel default mask
+	 * leaves POST_SEND/POST_RECV/REQ_NOTIFY_CQ off because not
+	 * every driver implements them (e.g., transport-less PD-only
+	 * drivers).  rxe and siw set them explicitly; do the same so
+	 * libibverbs's ioctl path can reach our .post_recv etc.
+	 */
+	dev->ibdev.uverbs_cmd_mask |=
+		BIT_ULL(IB_USER_VERBS_CMD_POST_SEND) |
+		BIT_ULL(IB_USER_VERBS_CMD_POST_RECV) |
+		BIT_ULL(IB_USER_VERBS_CMD_REQ_NOTIFY_CQ) |
+		BIT_ULL(IB_USER_VERBS_CMD_POLL_CQ);
+
 	ib_set_device_ops(&dev->ibdev, &cnuas_ib_ops);
 
 	ret = ib_register_device(&dev->ibdev, CNUAS_IB_DRV_NAME, NULL);
