@@ -76,7 +76,7 @@ static int cnuas_query_port(struct ib_device *ibdev, u32 port_num,
 	attr->lmc = 0;
 	attr->max_msg_sz = CNUAS_MAX_FRAME;
 	attr->pkey_tbl_len = 1;
-	attr->gid_tbl_len = 1;
+	attr->gid_tbl_len = CNUAS_GID_TBL_LEN;
 	attr->port_cap_flags = IB_PORT_CM_SUP | IB_PORT_REINIT_SUP;
 	attr->max_vl_num = 1;
 	attr->subnet_timeout = 0;
@@ -98,6 +98,19 @@ static int cnuas_query_gid(struct ib_device *ibdev, u32 port_num,
 
 	*gid = dev->gid;
 	return 0;
+}
+
+/*
+ * RoCEv2 lives on top of an Ethernet netdev; we MUST report
+ * ETHERNET as the link layer or ib_core won't run its
+ * netdev-event-driven GID-table refresh and the gid_tbl_len we
+ * advertise via get_port_immutable() will stay empty (consumers
+ * see GID :: and modify_qp(RTR) bounces with EINVAL on the peer).
+ */
+static enum rdma_link_layer cnuas_get_link_layer(struct ib_device *ibdev,
+						  u32 port_num)
+{
+	return IB_LINK_LAYER_ETHERNET;
 }
 
 static int cnuas_query_pkey(struct ib_device *ibdev, u32 port_num,
@@ -188,6 +201,7 @@ static int cnuas_poll_cq(struct ib_cq *ibcq, int num_entries,
 			  struct ib_wc *wc)
 {
 	struct cnuas_cq *cq = to_cnuas_cq(ibcq);
+	struct cnuas_dev *dev = to_cnuas_dev(ibcq->device);
 	unsigned long flags;
 	int polled = 0;
 
@@ -195,13 +209,43 @@ static int cnuas_poll_cq(struct ib_cq *ibcq, int num_entries,
 
 	while (polled < num_entries && cq->head != cq->tail) {
 		struct cnuas_cqe *entry = &cq->entries[cq->head % cq->num_entries];
+		struct cnuas_qp *qp;
 
 		wc[polled].wr_id = ((u64)entry->wr_id_hi << 32) | entry->wr_id_lo;
 		wc[polled].status = entry->status;
 		wc[polled].opcode = entry->opcode;
 		wc[polled].byte_len = entry->byte_len;
-		wc[polled].qp = NULL;
 		wc[polled].src_qp = entry->qp_num;
+		wc[polled].pkey_index = 0;
+		wc[polled].slid = 0;
+		wc[polled].sl = 0;
+		wc[polled].dlid_path_bits = 0;
+		wc[polled].port_num = 1;
+		wc[polled].wc_flags = 0;
+
+		/*
+		 * uverbs's copy_wc_to_user() dereferences wc->qp->qp_num
+		 * before sending the completion to user space; we MUST
+		 * resolve the QP from the qp_num stashed in the CQE.
+		 * Walk the per-dev hash under RCU just like the RX
+		 * notifier does.
+		 */
+		wc[polled].qp = NULL;
+		rcu_read_lock();
+		{
+			struct cnuas_qp *cur;
+			struct hlist_head *bucket =
+				&dev->qp_hash[entry->qp_num & CNUAS_QP_HASH_MASK];
+
+			hlist_for_each_entry_rcu(cur, bucket, hash_node) {
+				if (cur->qp_num == entry->qp_num) {
+					qp = cur;
+					wc[polled].qp = &qp->ibqp;
+					break;
+				}
+			}
+		}
+		rcu_read_unlock();
 
 		cq->head++;
 		polled++;
@@ -446,6 +490,11 @@ static u16 cnuas_udp_src_port(u32 src_qpn, u32 dest_qpn)
 	return (u16)(0xc000 | (h & 0x3fff));
 }
 
+static u8 cnuas_opcode_for_send_wr(const struct ib_send_wr *wr,
+				    enum ib_qp_type qp_type);
+static struct cnuas_mr *cnuas_mr_lookup_by_lkey(struct cnuas_qp *qp,
+						  u32 lkey);
+
 static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 				   struct cnuas_adapter *adapter,
 				   const struct ib_send_wr *wr,
@@ -528,13 +577,35 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 	if (qp->qp_type == IB_QPT_RC)
 		cnuas_bth_set_ackreq(bth, true);
 
-	/* Payload — gather SGEs into one contiguous run. */
+	/* Payload — gather SGEs into one contiguous run.  Each SGE
+	 * carries a userspace VA that we MUST NOT dereference from
+	 * kernel context; resolve via the MR's umem like we do on
+	 * the RX side.
+	 */
 	payload = skb_put(skb, payload_len);
 	for (i = 0; i < wr->num_sge; i++) {
-		void *src = (void *)(unsigned long)wr->sg_list[i].addr;
+		const struct ib_sge *sge = &wr->sg_list[i];
+		struct cnuas_mr *mr;
+		struct scatterlist *sgl;
+		unsigned int sgl_nents;
+		size_t offset;
+		int copied;
 
-		memcpy(payload, src, wr->sg_list[i].length);
-		payload += wr->sg_list[i].length;
+		mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
+		if (!mr || !mr->umem)
+			return -EINVAL;
+		if (sge->addr < mr->iova ||
+		    sge->addr + sge->length > mr->iova + mr->length)
+			return -EINVAL;
+
+		offset = sge->addr - mr->iova;
+		sgl = mr->umem->sgt_append.sgt.sgl;
+		sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
+		copied = sg_pcopy_to_buffer(sgl, sgl_nents, payload,
+					    sge->length, offset);
+		if (copied != sge->length)
+			return -EIO;
+		payload += sge->length;
 	}
 
 	/* ICRC — Phase H1 stubs as zeros.  Phase H2 will mask the
@@ -987,10 +1058,16 @@ static int cnuas_dereg_mr(struct ib_mr *ibmr, struct ib_udata *udata)
 static int cnuas_get_port_immutable(struct ib_device *ibdev, u32 port_num,
 				     struct ib_port_immutable *immutable)
 {
+	/*
+	 * Advertise RoCEv2 transport only.  Without netdev binding
+	 * the native-IB GID table would just stay empty; with it,
+	 * ib_core auto-populates RoCE GIDs from the bound netdev's
+	 * IP addresses.  CNUAS_GID_TBL_LEN matches rxe (1024) so
+	 * we can hold one GID per IPv4 + IPv6 address per netdev.
+	 */
 	immutable->pkey_tbl_len = 1;
-	immutable->gid_tbl_len = 1;
-	immutable->core_cap_flags = RDMA_CORE_PORT_IBA_ROCE_UDP_ENCAP |
-				    RDMA_CORE_PORT_IBA_IB;
+	immutable->gid_tbl_len = CNUAS_GID_TBL_LEN;
+	immutable->core_cap_flags = RDMA_CORE_PORT_IBA_ROCE_UDP_ENCAP;
 	immutable->max_mad_size = IB_MGMT_MAD_SIZE;
 
 	return 0;
@@ -1005,6 +1082,7 @@ static const struct ib_device_ops cnuas_ib_ops = {
 	.query_port = cnuas_query_port,
 	.query_gid = cnuas_query_gid,
 	.query_pkey = cnuas_query_pkey,
+	.get_link_layer = cnuas_get_link_layer,
 	.get_port_immutable = cnuas_get_port_immutable,
 
 	.alloc_ucontext = cnuas_alloc_ucontext,
@@ -1083,6 +1161,29 @@ static int __init cnuas_ib_init(void)
 
 	ib_set_device_ops(&dev->ibdev, &cnuas_ib_ops);
 
+	/*
+	 * Bind to the cnuas_net netdev BEFORE register so ib_core's
+	 * GID-table machinery picks up the netdev's IPv4/IPv6
+	 * addresses as RoCE GIDs (and re-runs whenever the addresses
+	 * change).  Without this, query_gid would return our static
+	 * fe80:: GID for native-IB transport but the GID table for
+	 * RoCE stays empty and modify_qp(RTR) at the peer fails
+	 * with "Failed to modify QP to RTR".
+	 */
+	dev->adapter = cnuas_net_get_primary_adapter();
+	if (dev->adapter)
+		dev->netdev = dev->adapter->netdev;
+	if (dev->netdev) {
+		ret = ib_device_set_netdev(&dev->ibdev, dev->netdev, 1);
+		if (ret) {
+			pr_err("cnuas_ib: ib_device_set_netdev failed: %d\n",
+			       ret);
+			xa_destroy(&dev->mr_xa);
+			ib_dealloc_device(&dev->ibdev);
+			return ret;
+		}
+	}
+
 	ret = ib_register_device(&dev->ibdev, CNUAS_IB_DRV_NAME, NULL);
 	if (ret) {
 		xa_destroy(&dev->mr_xa);
@@ -1091,9 +1192,6 @@ static int __init cnuas_ib_init(void)
 	}
 
 	WRITE_ONCE(cnuas_dev_instance, dev);
-	dev->adapter = cnuas_net_get_primary_adapter();
-	if (dev->adapter)
-		dev->netdev = dev->adapter->netdev;
 
 	ret = cnuas_net_rx_register(&cnuas_rocev2_rx_nb);
 	if (ret) {

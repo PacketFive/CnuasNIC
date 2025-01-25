@@ -23,6 +23,7 @@
 #define CNUAS_MAX_CQE        4096
 #define CNUAS_MAX_SGE        16
 #define CNUAS_MAX_INLINE     256
+#define CNUAS_GID_TBL_LEN    1024
 
 /*
  * QP lookup table for the RoCEv2 RX path.
