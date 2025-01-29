@@ -123,4 +123,136 @@ static inline void cnuas_bth_set_ackreq(struct cnuas_bth *b, bool ack)
 	b->apsn = cpu_to_be32(cur);
 }
 
+/*
+ * IBA ACK Extended Transport Header — 4 bytes, follows BTH for
+ * RC ACK and READ_RESP frames.
+ *
+ *   syndrome (1 byte): ACK type or NAK reason — see CNUAS_AETH_SYN_*
+ *   msn      (3 bytes): Message Sequence Number from the responder
+ *
+ * For Cnuas's simple coalesced-ACK model MSN is the highest
+ * fully-received contiguous PSN; the sender uses BTH.psn (carried
+ * in the same ACK frame) as the cumulative ACK point.
+ */
+struct cnuas_aeth {
+	__be32	syn_msn;	/* syndrome(8) | MSN(24) */
+} __packed;
+
+#define CNUAS_AETH_LEN		sizeof(struct cnuas_aeth)
+
+/*
+ * AETH syndrome (1-byte) is broken into:
+ *   bits [7:5] : code     — 000 ACK, 001 RNR, 011 NAK
+ *   bits [4:0] : value    — credits for ACK, timer for RNR, reason for NAK
+ *
+ * We only generate / parse a handful of values, named here.  See
+ * IBA C9-110 for the full table.
+ */
+#define CNUAS_AETH_CODE_ACK		(0x0u << 5)
+#define CNUAS_AETH_CODE_RNR		(0x1u << 5)
+#define CNUAS_AETH_CODE_NAK		(0x3u << 5)
+#define CNUAS_AETH_CODE_MASK		0xe0u
+
+#define CNUAS_AETH_ACK_CREDITS_MAX	0x1fu	/* in the value field */
+#define CNUAS_AETH_RNR_TIMER_DEFAULT	0x12u	/* ~10 ms per IBA C9-110 */
+
+/* NAK reasons (in the low 5 bits when code = NAK). */
+#define CNUAS_AETH_NAK_PSN_SEQ_ERR	0x00u
+#define CNUAS_AETH_NAK_INVAL_REQ	0x01u
+#define CNUAS_AETH_NAK_REM_ACC_ERR	0x02u
+#define CNUAS_AETH_NAK_REM_OP_ERR	0x03u
+#define CNUAS_AETH_NAK_INVAL_RD_REQ	0x04u
+
+static inline void cnuas_aeth_init(struct cnuas_aeth *a)
+{
+	a->syn_msn = 0;
+}
+
+static inline u8 cnuas_aeth_get_syndrome(const struct cnuas_aeth *a)
+{
+	return (u8)(be32_to_cpu(a->syn_msn) >> 24);
+}
+
+static inline void cnuas_aeth_set_syndrome(struct cnuas_aeth *a, u8 syn)
+{
+	u32 cur = be32_to_cpu(a->syn_msn);
+
+	a->syn_msn = cpu_to_be32((cur & 0x00ffffff) | ((u32)syn << 24));
+}
+
+static inline u32 cnuas_aeth_get_msn(const struct cnuas_aeth *a)
+{
+	return be32_to_cpu(a->syn_msn) & 0x00ffffff;
+}
+
+static inline void cnuas_aeth_set_msn(struct cnuas_aeth *a, u32 msn)
+{
+	u32 cur = be32_to_cpu(a->syn_msn);
+
+	a->syn_msn = cpu_to_be32((cur & 0xff000000) | (msn & 0x00ffffff));
+}
+
+/* Pre-baked ACK / NAK / RNR syndrome bytes for the common cases. */
+#define CNUAS_AETH_ACK_OK \
+	(CNUAS_AETH_CODE_ACK | CNUAS_AETH_ACK_CREDITS_MAX)
+#define CNUAS_AETH_RNR \
+	(CNUAS_AETH_CODE_RNR | CNUAS_AETH_RNR_TIMER_DEFAULT)
+#define CNUAS_AETH_NAK_OUT_OF_SEQ \
+	(CNUAS_AETH_CODE_NAK | CNUAS_AETH_NAK_PSN_SEQ_ERR)
+#define CNUAS_AETH_NAK_RKEY \
+	(CNUAS_AETH_CODE_NAK | CNUAS_AETH_NAK_REM_ACC_ERR)
+
+/*
+ * RETH accessors.  cnuas_reth already declares the struct; these
+ * inline helpers add cpu-order conversion the call sites used to
+ * open-code.
+ */
+static inline u64 cnuas_reth_get_va(const struct cnuas_reth *r)
+{
+	return be64_to_cpu(r->va);
+}
+
+static inline u32 cnuas_reth_get_rkey(const struct cnuas_reth *r)
+{
+	return be32_to_cpu(r->rkey);
+}
+
+static inline u32 cnuas_reth_get_dma_length(const struct cnuas_reth *r)
+{
+	return be32_to_cpu(r->dma_length);
+}
+
+static inline void cnuas_reth_set(struct cnuas_reth *r, u64 va,
+				   u32 rkey, u32 dma_length)
+{
+	r->va = cpu_to_be64(va);
+	r->rkey = cpu_to_be32(rkey);
+	r->dma_length = cpu_to_be32(dma_length);
+}
+
+/* Convenience predicates over a BTH opcode. */
+static inline bool cnuas_op_is_read_resp(u8 op)
+{
+	return op >= CNUAS_OP_RC_RDMA_READ_RESP_FIRST &&
+	       op <= CNUAS_OP_RC_RDMA_READ_RESP_ONLY;
+}
+
+static inline bool cnuas_op_is_send(u8 op)
+{
+	return op <= CNUAS_OP_RC_SEND_ONLY_IMM;
+}
+
+static inline bool cnuas_op_is_write(u8 op)
+{
+	return op >= CNUAS_OP_RC_RDMA_WRITE_FIRST &&
+	       op <= CNUAS_OP_RC_RDMA_WRITE_ONLY_IMM;
+}
+
+static inline bool cnuas_op_carries_payload(u8 op)
+{
+	/* Everything except bare ACK/NAK and READ_REQ carries data. */
+	return op != CNUAS_OP_RC_ACK &&
+	       op != CNUAS_OP_RC_RDMA_READ_REQ;
+}
+
 #endif /* CNUAS_PROTO_H */
