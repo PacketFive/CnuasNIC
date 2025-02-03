@@ -8,6 +8,7 @@
 #include <linux/list.h>
 #include <linux/hash.h>
 #include <linux/xarray.h>
+#include <linux/timer.h>
 
 #include "cnuas_net.h"
 
@@ -134,6 +135,31 @@ struct cnuas_recv_wqe {
 	u8  used;
 };
 
+/*
+ * One outstanding (unacked) send Work Request.  Allocated per WR by
+ * post_send, freed when the responder ACKs it (or when the QP
+ * transitions to ERROR after the retry budget is exhausted).
+ *
+ * The cloned skb is retained so the retransmit timer can re-emit
+ * the same wire bytes verbatim without having to walk the umem
+ * scatterlist again -- avoids racing against application memory
+ * being freed/remapped between the original send and the retry.
+ */
+struct cnuas_unacked_wr {
+	struct list_head list;	/* qp->unacked_list */
+	u32 psn;		/* 24-bit PSN this packet carries  */
+	u64 wr_id;		/* completion wr_id                 */
+	u32 byte_len;
+	enum ib_wc_opcode wc_opcode;
+	struct sk_buff *tx_skb_template;	/* cloned each retransmit */
+};
+
+#define CNUAS_DEFAULT_SEND_WINDOW	16
+#define CNUAS_DEFAULT_RETRY_CNT	7
+#define CNUAS_DEFAULT_RNR_RETRY	7
+/* attr->timeout = 14 (IBA default) -> 4.096us * 2^14 = ~67 ms. */
+#define CNUAS_DEFAULT_RETRY_TIMER_MS	100
+
 struct cnuas_qp {
 	struct ib_qp ibqp;
 	struct cnuas_dev *dev;
@@ -175,6 +201,39 @@ struct cnuas_qp {
 	u32 recv_ring_size;	/* power of two, 0 if not allocated */
 	u32 recv_head;		/* RX consumer  */
 	u32 recv_tail;		/* post_recv producer  */
+
+	/*
+	 * RC reliability bookkeeping (Phase H3).
+	 *
+	 *   unacked_list      -- FIFO of struct cnuas_unacked_wr,
+	 *                        oldest first.  Drained by the ACK
+	 *                        absorption path; walked by the
+	 *                        retransmit timer.
+	 *   unacked_count     -- length of unacked_list; throttled
+	 *                        against max_send_window.
+	 *   max_send_window   -- max in-flight WRs (sliding window).
+	 *                        Derived from attr->cap.max_send_wr
+	 *                        and attr->max_rd_atomic at RTS.
+	 *   last_acked_psn    -- cumulative-ACK point (24-bit).
+	 *   retry_timer       -- per-QP RTO timer; armed when
+	 *                        unacked_list is non-empty.
+	 *   retry_timer_jiffies -- RTO interval; derived from
+	 *                        attr->timeout at RTS.
+	 *   retry_cnt_remaining     -- attr->retry_cnt budget.
+	 *   rnr_retry_cnt_remaining -- attr->rnr_retry budget.
+	 *   min_rnr_timer_jiffies   -- min_rnr_timer (encoded into
+	 *                        the AETH we send back on RNR).
+	 */
+	spinlock_t unacked_lock;
+	struct list_head unacked_list;
+	u32 unacked_count;
+	u32 max_send_window;
+	u32 last_acked_psn;
+	struct timer_list retry_timer;
+	unsigned long retry_timer_jiffies;
+	u8 retry_cnt_remaining;
+	u8 rnr_retry_cnt_remaining;
+	u8 min_rnr_timer;	/* IBA-encoded; 0..31 -> 655us..491ms */
 
 	/* RCU-protected hash table linkage; readers in the RX
 	 * notifier walk the bucket without taking any per-QP lock.
