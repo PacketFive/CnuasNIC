@@ -26,6 +26,19 @@ static inline struct cnuas_dev *cnuas_dev_get(void)
 	return READ_ONCE(cnuas_dev_instance);
 }
 
+/* Forward declarations: kept up here so any function below can
+ * reach the H3 reliability helpers and the late-defined helpers
+ * without ordering tricks.
+ */
+static u8 cnuas_opcode_for_send_wr(const struct ib_send_wr *wr,
+				    enum ib_qp_type qp_type);
+static struct cnuas_mr *cnuas_mr_lookup_by_lkey(struct cnuas_qp *qp,
+						  u32 lkey);
+static void cnuas_qp_retransmit_timer_fn(struct timer_list *t);
+static void cnuas_qp_flush_unacked(struct cnuas_qp *qp,
+				    enum ib_wc_status status);
+static unsigned long cnuas_timeout_to_jiffies(u8 timeout);
+
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("PacketFive / Project Cnuas");
 MODULE_DESCRIPTION("Cnuas RoCE-IB-vNIC RDMA driver");
@@ -276,7 +289,6 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 	if (attr->cap.max_send_wr > CNUAS_MAX_QP_WR ||
 	    attr->cap.max_recv_wr > CNUAS_MAX_QP_WR)
 		return -EINVAL;
-
 	qp->dev = dev;
 	qp->send_cq = to_cnuas_cq(attr->send_cq);
 	qp->recv_cq = to_cnuas_cq(attr->recv_cq);
@@ -285,6 +297,27 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 
 	spin_lock_init(&qp->sq_lock);
 	spin_lock_init(&qp->rq_lock);
+
+	/* H3 reliability state: empty queue, timer wired but inert
+	 * (only fires once we get an unacked entry on the list).
+	 * Retry parameters get their real values from modify_qp(RTS);
+	 * apply defaults now so an early send (illegal but defensive)
+	 * doesn't divide by zero.
+	 */
+	spin_lock_init(&qp->unacked_lock);
+	INIT_LIST_HEAD(&qp->unacked_list);
+	qp->unacked_count = 0;
+	qp->max_send_window = attr->cap.max_send_wr ?
+			      min_t(u32, attr->cap.max_send_wr,
+				    CNUAS_DEFAULT_SEND_WINDOW * 4) :
+			      CNUAS_DEFAULT_SEND_WINDOW;
+	qp->last_acked_psn = 0;
+	timer_setup(&qp->retry_timer, cnuas_qp_retransmit_timer_fn, 0);
+	qp->retry_timer_jiffies =
+		msecs_to_jiffies(CNUAS_DEFAULT_RETRY_TIMER_MS);
+	qp->retry_cnt_remaining = CNUAS_DEFAULT_RETRY_CNT;
+	qp->rnr_retry_cnt_remaining = CNUAS_DEFAULT_RNR_RETRY;
+	qp->min_rnr_timer = 0;
 
 	/* Receive ring: power-of-two depth so head/tail indices wrap
 	 * cleanly under (idx & (size-1)).  attr->cap.max_recv_wr of
@@ -363,14 +396,29 @@ static int cnuas_modify_qp(struct ib_qp *ibqp,
 				 */
 				qp->expected_psn = attr->rq_psn & 0xffffff;
 			}
+			if (attr_mask & IB_QP_MIN_RNR_TIMER)
+				qp->min_rnr_timer = attr->min_rnr_timer;
 			break;
 		case IB_QPS_RTS:
 			qp->state = CNUAS_QP_STATE_RTS;
 			if (attr_mask & IB_QP_SQ_PSN)
 				qp->next_psn = attr->sq_psn & 0xffffff;
+			/* H3: latch retry parameters from the consumer. */
+			if (attr_mask & IB_QP_TIMEOUT)
+				qp->retry_timer_jiffies =
+					cnuas_timeout_to_jiffies(attr->timeout);
+			if (attr_mask & IB_QP_RETRY_CNT)
+				qp->retry_cnt_remaining = attr->retry_cnt;
+			if (attr_mask & IB_QP_RNR_RETRY)
+				qp->rnr_retry_cnt_remaining = attr->rnr_retry;
 			break;
 		case IB_QPS_ERR:
 			qp->state = CNUAS_QP_STATE_ERROR;
+			/* H3: flush every outstanding WR as a flushed-
+			 * error completion so the consumer sees them,
+			 * matching IBA C9-114.
+			 */
+			cnuas_qp_flush_unacked(qp, IB_WC_WR_FLUSH_ERR);
 			break;
 		default:
 			return -EINVAL;
@@ -393,6 +441,14 @@ static int cnuas_destroy_qp(struct ib_qp *ibqp, struct ib_udata *udata)
 	 * tearing down the recv ring.
 	 */
 	synchronize_rcu();
+
+	/* H3: flush unacked WRs and shut down the retry timer.
+	 * timer_shutdown_sync ensures no further callbacks can fire
+	 * after this returns -- including ones already pending on
+	 * another CPU.
+	 */
+	cnuas_qp_flush_unacked(qp, IB_WC_WR_FLUSH_ERR);
+	timer_shutdown_sync(&qp->retry_timer);
 
 	kfree(qp->recv_ring);
 	qp->recv_ring = NULL;
@@ -494,6 +550,218 @@ static u8 cnuas_opcode_for_send_wr(const struct ib_send_wr *wr,
 				    enum ib_qp_type qp_type);
 static struct cnuas_mr *cnuas_mr_lookup_by_lkey(struct cnuas_qp *qp,
 						  u32 lkey);
+
+/* ----- RC reliability infrastructure (Phase H3) -------------------- */
+
+/*
+ * Bump our cumulative ACK point and complete any unacked WRs whose
+ * PSN is at or before @ack_psn.
+ *
+ * Called from:
+ *   - cnuas_post_send (Phase H3.2): immediately after enqueue so
+ *     completions still fire synchronously and no-ACK consumers
+ *     (e.g. ibv_rc_pingpong against our own loopback) keep working.
+ *   - cnuas_rocev2_rx ACK-frame handler (Phase H3.3): when an
+ *     ACK comes back from the responder.
+ *
+ * @syndrome encodes whether this is a positive ACK or a NAK.  On
+ * NAK we still drop the matching WRs from the queue but generate
+ * an error completion instead of IB_WC_SUCCESS.
+ */
+static void cnuas_qp_absorb_ack(struct cnuas_qp *qp, u32 ack_psn,
+				 u8 syndrome)
+{
+	LIST_HEAD(to_complete);
+	struct cnuas_unacked_wr *u, *tmp;
+	unsigned long flags;
+	bool nak;
+
+	nak = (syndrome & CNUAS_AETH_CODE_MASK) == CNUAS_AETH_CODE_NAK;
+
+	spin_lock_irqsave(&qp->unacked_lock, flags);
+	list_for_each_entry_safe(u, tmp, &qp->unacked_list, list) {
+		/*
+		 * 24-bit signed comparison so PSN wraparound is
+		 * handled correctly: ack_psn - u->psn >= 0 modulo 2^24.
+		 */
+		s32 delta = (s32)((ack_psn - u->psn) << 8) >> 8;
+
+		if (delta < 0)
+			break;
+		list_move_tail(&u->list, &to_complete);
+		qp->unacked_count--;
+		qp->last_acked_psn = u->psn;
+	}
+	if (list_empty(&qp->unacked_list))
+		timer_delete(&qp->retry_timer);
+	spin_unlock_irqrestore(&qp->unacked_lock, flags);
+
+	list_for_each_entry_safe(u, tmp, &to_complete, list) {
+		enum ib_wc_status status = nak ? IB_WC_REM_OP_ERR :
+					        IB_WC_SUCCESS;
+		cnuas_cq_add_entry(qp->send_cq, qp->qp_num, u->wr_id,
+				    u->byte_len, status, u->wc_opcode);
+		list_del(&u->list);
+		if (u->tx_skb_template)
+			kfree_skb(u->tx_skb_template);
+		kfree(u);
+	}
+}
+
+/*
+ * Enqueue a freshly-built TX skb onto the per-QP unacked list and
+ * clone it so the retransmit timer can re-emit it without touching
+ * the application's umem (which may have been freed or remapped
+ * between the original send and a retry).  Caller still owns @skb
+ * and must dev_queue_xmit() it afterwards.
+ *
+ * Returns 0 on success, -ENOMEM on either the kmalloc for the
+ * tracking node or the skb_clone failure.  Send-window overflow
+ * (queue full) is checked separately in the caller.
+ */
+static int cnuas_qp_enqueue_unacked(struct cnuas_qp *qp,
+				     u32 psn, u64 wr_id, u32 byte_len,
+				     enum ib_wc_opcode wc_opcode,
+				     struct sk_buff *skb)
+{
+	struct cnuas_unacked_wr *u;
+	unsigned long flags;
+
+	u = kmalloc(sizeof(*u), GFP_ATOMIC);
+	if (!u)
+		return -ENOMEM;
+
+	u->psn = psn & 0xffffff;
+	u->wr_id = wr_id;
+	u->byte_len = byte_len;
+	u->wc_opcode = wc_opcode;
+	u->tx_skb_template = skb_clone(skb, GFP_ATOMIC);
+	if (!u->tx_skb_template) {
+		kfree(u);
+		return -ENOMEM;
+	}
+
+	spin_lock_irqsave(&qp->unacked_lock, flags);
+	list_add_tail(&u->list, &qp->unacked_list);
+	qp->unacked_count++;
+	/*
+	 * (Re-)arm the retry timer.  mod_timer is idempotent; if it
+	 * was already armed we just bump the deadline, matching the
+	 * IBA "ACK reset on activity" requirement.
+	 */
+	mod_timer(&qp->retry_timer, jiffies + qp->retry_timer_jiffies);
+	spin_unlock_irqrestore(&qp->unacked_lock, flags);
+	return 0;
+}
+
+/*
+ * RTO callback.  Walks the unacked list and re-emits each frame.
+ * Decrements the retry budget; on exhaustion flushes the queue as
+ * error completions and transitions the QP to ERROR.
+ *
+ * Currently unused in Phase H3.2 because cnuas_post_send drains
+ * its own enqueue with a synthetic ACK -- the timer is wired up so
+ * Phase H3.3 just has to stop calling absorb_ack synchronously and
+ * the retry path comes alive.
+ */
+static void cnuas_qp_retransmit_timer_fn(struct timer_list *t)
+{
+	struct cnuas_qp *qp = from_timer(qp, t, retry_timer);
+	struct cnuas_unacked_wr *u;
+	unsigned long flags;
+	bool exhausted = false;
+
+	spin_lock_irqsave(&qp->unacked_lock, flags);
+	if (qp->retry_cnt_remaining == 0) {
+		exhausted = true;
+	} else {
+		qp->retry_cnt_remaining--;
+		/* Re-emit a clone of each tracked skb. */
+		list_for_each_entry(u, &qp->unacked_list, list) {
+			struct sk_buff *skb;
+
+			if (!u->tx_skb_template)
+				continue;
+			skb = skb_clone(u->tx_skb_template, GFP_ATOMIC);
+			if (!skb)
+				continue;
+			dev_queue_xmit(skb);
+		}
+		mod_timer(&qp->retry_timer,
+			  jiffies + qp->retry_timer_jiffies);
+	}
+	spin_unlock_irqrestore(&qp->unacked_lock, flags);
+
+	if (exhausted) {
+		LIST_HEAD(to_complete);
+		struct cnuas_unacked_wr *tmp;
+
+		spin_lock_irqsave(&qp->unacked_lock, flags);
+		list_splice_init(&qp->unacked_list, &to_complete);
+		qp->unacked_count = 0;
+		qp->state = CNUAS_QP_STATE_ERROR;
+		spin_unlock_irqrestore(&qp->unacked_lock, flags);
+
+		list_for_each_entry_safe(u, tmp, &to_complete, list) {
+			cnuas_cq_add_entry(qp->send_cq, qp->qp_num,
+					    u->wr_id, u->byte_len,
+					    IB_WC_RETRY_EXC_ERR,
+					    u->wc_opcode);
+			list_del(&u->list);
+			if (u->tx_skb_template)
+				kfree_skb(u->tx_skb_template);
+			kfree(u);
+		}
+	}
+}
+
+/*
+ * Drain all unacked WRs as error completions (called from
+ * destroy_qp and from modify_qp(ERR) transitions).
+ */
+static void cnuas_qp_flush_unacked(struct cnuas_qp *qp,
+				    enum ib_wc_status status)
+{
+	LIST_HEAD(to_complete);
+	struct cnuas_unacked_wr *u, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&qp->unacked_lock, flags);
+	list_splice_init(&qp->unacked_list, &to_complete);
+	qp->unacked_count = 0;
+	timer_delete(&qp->retry_timer);
+	spin_unlock_irqrestore(&qp->unacked_lock, flags);
+
+	list_for_each_entry_safe(u, tmp, &to_complete, list) {
+		cnuas_cq_add_entry(qp->send_cq, qp->qp_num, u->wr_id,
+				    u->byte_len, status, u->wc_opcode);
+		list_del(&u->list);
+		if (u->tx_skb_template)
+			kfree_skb(u->tx_skb_template);
+		kfree(u);
+	}
+}
+
+/* IBA-encoded retry-timeout exponent -> jiffies.
+ *
+ *   timeout = 0..31; the wire-level RTO is 4.096 us * 2^timeout.
+ *   We clamp to [10 ms .. 1 s] -- emulated link doesn't need sub-ms
+ *   retransmits, and we don't want a single timer fault to hang a
+ *   workload forever.
+ */
+static unsigned long cnuas_timeout_to_jiffies(u8 timeout)
+{
+	u64 us = 4096ULL << min_t(u8, timeout, 31);
+
+	/* 4.096us << 31 overflows; clamp.  Convert to ms first to
+	 * avoid jiffies overflow on slow HZ.
+	 */
+	if (us > 1000ULL * 1000ULL)
+		us = 1000ULL * 1000ULL;
+	if (us < 10ULL * 1000ULL)
+		us = 10ULL * 1000ULL;
+	return usecs_to_jiffies(us);
+}
 
 static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 				   struct cnuas_adapter *adapter,
@@ -701,30 +969,63 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 		for (i = 0; i < wr->num_sge; i++)
 			payload_len += wr->sg_list[i].length;
 
-		ret = cnuas_build_rocev2_skb(qp, adapter, wr, opcode, &skb);
-		if (ret) {
-			*bad_wr = wr;
-			break;
-		}
-
-		ret = dev_queue_xmit(skb);
-		if (ret < 0) {
-			/* dev_queue_xmit consumed the skb on failure */
-			*bad_wr = wr;
-			break;
-		}
-		ret = 0;
-
-		/* Phase H1 generates the completion synchronously.
-		 * Phase H2 will defer it to a real TX-complete
-		 * callback from cnuas_net so ordering with RX
-		 * stays correct under retransmits.
+		/* H3: throttle against the send window so we don't run
+		 * the responder out of credits.  Phase H3.2 keeps the
+		 * window large (since we self-ACK immediately below)
+		 * but the check is here so Phase H3.3's real ACK loop
+		 * gets back-pressure for free.
 		 */
-		cnuas_cq_add_entry(qp->send_cq, qp->qp_num, wr->wr_id,
-				    payload_len, IB_WC_SUCCESS,
-				    IB_WC_SEND);
+		if (qp->unacked_count >= qp->max_send_window) {
+			ret = -ENOMEM;
+			*bad_wr = wr;
+			break;
+		}
 
-		qp->next_psn = (qp->next_psn + 1) & 0xffffff;
+		{
+			u32 psn = qp->next_psn;
+			enum ib_wc_opcode wc_op =
+				cnuas_op_is_write(opcode) ? IB_WC_RDMA_WRITE :
+							     IB_WC_SEND;
+
+			ret = cnuas_build_rocev2_skb(qp, adapter, wr, opcode,
+						      &skb);
+			if (ret) {
+				*bad_wr = wr;
+				break;
+			}
+
+			ret = cnuas_qp_enqueue_unacked(qp, psn, wr->wr_id,
+							payload_len, wc_op,
+							skb);
+			if (ret) {
+				kfree_skb(skb);
+				*bad_wr = wr;
+				break;
+			}
+
+			ret = dev_queue_xmit(skb);
+			if (ret < 0) {
+				/* dev_queue_xmit consumed the skb on
+				 * failure; the tracking node still owns
+				 * its skb_clone and the retransmit timer
+				 * will re-emit.  Surface the error to
+				 * the consumer rather than burying it.
+				 */
+				*bad_wr = wr;
+				break;
+			}
+			ret = 0;
+
+			/* H3.2: synchronous self-ACK preserves Phase H2
+			 * semantics (instant completion) until H3.3 wires
+			 * in real ACK reception.  At that point this line
+			 * is removed and the responder's ACK frame drives
+			 * the completion instead.
+			 */
+			cnuas_qp_absorb_ack(qp, psn, CNUAS_AETH_ACK_OK);
+
+			qp->next_psn = (qp->next_psn + 1) & 0xffffff;
+		}
 		wr = wr->next;
 	}
 
