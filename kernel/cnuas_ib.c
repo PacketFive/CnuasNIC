@@ -38,6 +38,7 @@ static void cnuas_qp_retransmit_timer_fn(struct timer_list *t);
 static void cnuas_qp_flush_unacked(struct cnuas_qp *qp,
 				    enum ib_wc_status status);
 static unsigned long cnuas_timeout_to_jiffies(u8 timeout);
+static int cnuas_send_ack(struct cnuas_qp *qp, u32 ack_psn, u8 syndrome);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("PacketFive / Project Cnuas");
@@ -917,6 +918,111 @@ static u8 cnuas_opcode_for_send_wr(const struct ib_send_wr *wr,
 	}
 }
 
+/*
+ * Build an ACK/NAK frame and push it onto the wire.
+ *
+ * Wire layout: same as a data frame minus payload, plus AETH
+ * after BTH:
+ *
+ *   [eth 14] [ipv4 20] [udp 8] [bth 12] [aeth 4] [icrc 4]
+ *
+ * @ack_psn  -- the PSN this frame is acknowledging (cumulative).
+ *              Carried in BTH.psn so the requester can match it
+ *              against its unacked list.
+ * @syndrome -- pre-baked AETH syndrome byte
+ *              (CNUAS_AETH_ACK_OK / _NAK_OUT_OF_SEQ / _RNR / etc).
+ *
+ * Sends in a single shot; no retransmit tracking for ACKs (they
+ * are stateless -- a lost ACK just delays the requester until its
+ * RTO fires, at which point we'll generate another ACK in
+ * response to the retransmission).
+ */
+static int cnuas_send_ack(struct cnuas_qp *qp, u32 ack_psn, u8 syndrome)
+{
+	struct cnuas_adapter *adapter;
+	struct net_device *netdev;
+	struct sk_buff *skb;
+	struct ethhdr *eth;
+	struct iphdr *iph;
+	struct udphdr *udph;
+	struct cnuas_bth *bth;
+	struct cnuas_aeth *aeth;
+	u8 *icrc;
+	u32 frame_len;
+	__be32 src_ip;
+	int ret;
+
+	adapter = cnuas_net_get_primary_adapter();
+	if (!adapter)
+		return -ENETDOWN;
+	netdev = adapter->netdev;
+	if (!netif_running(netdev))
+		return -ENETDOWN;
+
+	src_ip = cnuas_select_src_ip(netdev);
+	if (!src_ip)
+		return -EADDRNOTAVAIL;
+
+	frame_len = ETH_HLEN + sizeof(*iph) + sizeof(*udph) +
+		    CNUAS_BTH_LEN + CNUAS_AETH_LEN + CNUAS_ICRC_LEN;
+
+	skb = netdev_alloc_skb(netdev, frame_len + NET_IP_ALIGN);
+	if (!skb)
+		return -ENOMEM;
+
+	skb_reserve(skb, NET_IP_ALIGN);
+	skb->dev = netdev;
+	skb->protocol = htons(ETH_P_IP);
+
+	eth = skb_put(skb, ETH_HLEN);
+	memcpy(eth->h_dest, qp->dest_mac, ETH_ALEN);
+	memcpy(eth->h_source, netdev->dev_addr, ETH_ALEN);
+	eth->h_proto = htons(ETH_P_IP);
+
+	iph = skb_put(skb, sizeof(*iph));
+	memset(iph, 0, sizeof(*iph));
+	iph->version = 4;
+	iph->ihl = 5;
+	iph->tos = qp->traffic_class;
+	iph->tot_len = htons(sizeof(*iph) + sizeof(*udph) +
+			     CNUAS_BTH_LEN + CNUAS_AETH_LEN +
+			     CNUAS_ICRC_LEN);
+	iph->id = 0;
+	iph->frag_off = htons(IP_DF);
+	iph->ttl = qp->hop_limit ?: 64;
+	iph->protocol = IPPROTO_UDP;
+	iph->saddr = src_ip;
+	iph->daddr = qp->dest_ip;
+	iph->check = ip_fast_csum((u8 *)iph, iph->ihl);
+
+	udph = skb_put(skb, sizeof(*udph));
+	udph->source = htons(cnuas_udp_src_port(qp->qp_num,
+						 qp->dest_qp_num));
+	udph->dest = htons(CNUAS_ROCE_UDP_DPORT);
+	udph->len = htons(sizeof(*udph) + CNUAS_BTH_LEN +
+			  CNUAS_AETH_LEN + CNUAS_ICRC_LEN);
+	udph->check = 0;
+
+	bth = skb_put(skb, CNUAS_BTH_LEN);
+	cnuas_bth_init(bth);
+	bth->opcode = CNUAS_OP_RC_ACK;
+	cnuas_bth_set_dqpn(bth, qp->dest_qp_num);
+	cnuas_bth_set_psn(bth, ack_psn);
+	/* Bare ACK never asks for an ACK in return. */
+	cnuas_bth_set_ackreq(bth, false);
+
+	aeth = skb_put(skb, CNUAS_AETH_LEN);
+	cnuas_aeth_init(aeth);
+	cnuas_aeth_set_syndrome(aeth, syndrome);
+	cnuas_aeth_set_msn(aeth, ack_psn);
+
+	icrc = skb_put(skb, CNUAS_ICRC_LEN);
+	memset(icrc, 0, CNUAS_ICRC_LEN);
+
+	ret = dev_queue_xmit(skb);
+	return ret < 0 ? ret : 0;
+}
+
 static int cnuas_post_send(struct ib_qp *ibqp,
 			    const struct ib_send_wr *wr,
 			    const struct ib_send_wr **bad_wr)
@@ -1016,13 +1122,14 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 			}
 			ret = 0;
 
-			/* H3.2: synchronous self-ACK preserves Phase H2
-			 * semantics (instant completion) until H3.3 wires
-			 * in real ACK reception.  At that point this line
-			 * is removed and the responder's ACK frame drives
-			 * the completion instead.
+			/*
+			 * Completion is deferred until the responder's
+			 * ACK is absorbed by cnuas_rocev2_rx ->
+			 * cnuas_qp_absorb_ack().  If we never hear back
+			 * the retransmit timer will eventually fire and
+			 * either re-send (within the retry budget) or
+			 * complete with IB_WC_RETRY_EXC_ERR.
 			 */
-			cnuas_qp_absorb_ack(qp, psn, CNUAS_AETH_ACK_OK);
 
 			qp->next_psn = (qp->next_psn + 1) & 0xffffff;
 		}
@@ -1139,6 +1246,137 @@ static int cnuas_post_recv(struct ib_qp *ibqp,
  * report consumed=1 / NOTIFY_STOP so the netdev's NAPI loop knows
  * to skip its normal Linux IP-stack hand-off for this skb.
  */
+/*
+ * Handle a received ACK / NAK frame.
+ *
+ * Pure sender-side state-machine wakeup: parse the AETH, hand the
+ * (ack_psn, syndrome) tuple to cnuas_qp_absorb_ack which retires
+ * matched WRs from the unacked list and generates their send
+ * completions.
+ */
+static void cnuas_rx_handle_ack(struct cnuas_qp *qp,
+				 const struct cnuas_bth *bth,
+				 const u8 *payload, size_t payload_len)
+{
+	const struct cnuas_aeth *aeth;
+	u32 ack_psn;
+	u8 syndrome;
+
+	if (payload_len < CNUAS_AETH_LEN)
+		return;
+	aeth = (const struct cnuas_aeth *)payload;
+	syndrome = cnuas_aeth_get_syndrome(aeth);
+	ack_psn = cnuas_bth_get_psn(bth);
+
+	cnuas_qp_absorb_ack(qp, ack_psn, syndrome);
+}
+
+/*
+ * Handle a received data frame (SEND or RDMA WRITE).
+ *
+ * PSN-ordering rules per IBA 9.7.5:
+ *   - psn == expected_psn  -- deliver, advance expected_psn,
+ *                              send ACK if BTH.ackreq is set.
+ *   - psn < expected_psn   -- duplicate (peer didn't see our ACK).
+ *                              Drop the data but re-send the ACK
+ *                              for the most recent in-order PSN so
+ *                              the peer can stop retransmitting.
+ *   - psn > expected_psn   -- gap in the sequence.  Drop the data
+ *                              and send NAK(PSN_SEQ_ERR) -- peer
+ *                              must rewind and retry from
+ *                              expected_psn.
+ *
+ * RNR (Receiver Not Ready) is signalled when a SEND arrives with
+ * no posted recv WQE: send a NAK with the RNR syndrome containing
+ * our min_rnr_timer, peer waits then retries.  RDMA WRITE doesn't
+ * RNR because it targets a pinned MR, not a posted buffer.
+ */
+static int cnuas_rx_handle_data(struct cnuas_qp *qp,
+				 const struct cnuas_bth *bth,
+				 const u8 *payload, size_t payload_len,
+				 u32 psn)
+{
+	struct cnuas_recv_wqe *slot;
+	struct scatterlist *sgl;
+	unsigned int sgl_nents;
+	u64 wr_id;
+	u32 idx;
+	int ret;
+	bool ack_req = !!(be32_to_cpu(bth->apsn) & 0x80000000u);
+	u32 expected;
+	s32 delta;
+
+	expected = qp->expected_psn;
+	delta = (s32)((psn - expected) << 8) >> 8;
+
+	if (delta < 0) {
+		/* Duplicate.  Re-ACK the last in-order PSN so the
+		 * peer's retransmit timer stops.
+		 */
+		cnuas_send_ack(qp, (expected - 1) & 0xffffff,
+				CNUAS_AETH_ACK_OK);
+		return 0;
+	}
+	if (delta > 0) {
+		/* Out-of-order.  Tell the peer to rewind. */
+		cnuas_send_ack(qp, (expected - 1) & 0xffffff,
+				CNUAS_AETH_NAK_OUT_OF_SEQ);
+		return 0;
+	}
+
+	/* In-order data frame; deliver. */
+	spin_lock(&qp->rq_lock);
+	if (qp->recv_head == qp->recv_tail) {
+		spin_unlock(&qp->rq_lock);
+		/* No posted buffer: RNR-NAK so peer waits + retries
+		 * rather than treating this as a hard transport error.
+		 */
+		cnuas_send_ack(qp, psn,
+				CNUAS_AETH_CODE_RNR |
+				(qp->min_rnr_timer & 0x1f));
+		return 0;
+	}
+	idx = qp->recv_head & (qp->recv_ring_size - 1);
+	slot = &qp->recv_ring[idx];
+
+	if (payload_len > slot->length) {
+		spin_unlock(&qp->rq_lock);
+		cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+		return 0;
+	}
+
+	sgl = slot->umem->sgt_append.sgt.sgl;
+	sgl_nents = slot->umem->sgt_append.sgt.orig_nents;
+	ret = sg_pcopy_from_buffer(sgl, sgl_nents,
+				   (void *)payload, payload_len,
+				   slot->mr_offset);
+	if (ret != payload_len) {
+		spin_unlock(&qp->rq_lock);
+		cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+		return 0;
+	}
+
+	wr_id = slot->wr_id;
+	slot->used = 0;
+	qp->recv_head++;
+	qp->expected_psn = (psn + 1) & 0xffffff;
+	spin_unlock(&qp->rq_lock);
+
+	cnuas_cq_add_entry(qp->recv_cq, qp->qp_num, wr_id,
+			    payload_len, IB_WC_SUCCESS, IB_WC_RECV);
+
+	/* Send an ACK whenever the peer asked for one (BTH.ackreq).
+	 * Phase H1's cnuas_post_send sets ackreq on every RC frame,
+	 * so this fires for every data packet -- matches IBA C9-149
+	 * "ACK each RC packet" mode.  Coalescing is a future
+	 * optimisation (one ACK per N frames).
+	 */
+	if (ack_req)
+		cnuas_send_ack(qp, psn, CNUAS_AETH_ACK_OK);
+
+	return 0;
+}
+
 static int cnuas_rocev2_rx(struct notifier_block *nb,
 			    unsigned long val, void *p)
 {
@@ -1149,14 +1387,11 @@ static int cnuas_rocev2_rx(struct notifier_block *nb,
 	const struct udphdr *udph;
 	const struct cnuas_bth *bth;
 	struct cnuas_qp *qp;
-	struct cnuas_recv_wqe *slot;
-	struct scatterlist *sgl;
 	size_t l3, l4, bth_off, payload_off, payload_len;
 	size_t udp_payload, ip_total, total_min;
-	unsigned int sgl_nents;
-	u32 dqpn, psn, idx;
+	u32 dqpn, psn;
 	const void *payload;
-	int ret;
+	u8 opcode;
 
 	(void)val;
 	(void)nb;
@@ -1197,6 +1432,7 @@ static int cnuas_rocev2_rx(struct notifier_block *nb,
 
 	dqpn = cnuas_bth_get_dqpn(bth);
 	psn = cnuas_bth_get_psn(bth);
+	opcode = bth->opcode;
 
 	payload_off = bth_off + CNUAS_BTH_LEN;
 	payload_len = udp_payload - sizeof(*udph) - CNUAS_BTH_LEN
@@ -1234,52 +1470,14 @@ static int cnuas_rocev2_rx(struct notifier_block *nb,
 		goto drop;
 	}
 
-	/* Pop next recv WQE.  Drop on no-WQE (RNR) rather than NAK
-	 * for Phase H2; H3 will add proper RNR handling.
-	 */
-	spin_lock(&qp->rq_lock);
-	if (qp->recv_head == qp->recv_tail) {
-		spin_unlock(&qp->rq_lock);
-		rcu_read_unlock();
-		goto drop;
+	if (opcode == CNUAS_OP_RC_ACK) {
+		cnuas_rx_handle_ack(qp, bth, payload, payload_len);
+	} else if (cnuas_op_is_send(opcode) || cnuas_op_is_write(opcode)) {
+		cnuas_rx_handle_data(qp, bth, payload, payload_len, psn);
+	} else {
+		/* READ_REQ / READ_RESP handlers are a separate change. */
 	}
-	idx = qp->recv_head & (qp->recv_ring_size - 1);
-	slot = &qp->recv_ring[idx];
-
-	if (payload_len > slot->length) {
-		spin_unlock(&qp->rq_lock);
-		rcu_read_unlock();
-		goto drop;
-	}
-
-	sgl = slot->umem->sgt_append.sgt.sgl;
-	sgl_nents = slot->umem->sgt_append.sgt.orig_nents;
-	ret = sg_pcopy_from_buffer(sgl, sgl_nents,
-				   (void *)payload, payload_len,
-				   slot->mr_offset);
-	if (ret != payload_len) {
-		spin_unlock(&qp->rq_lock);
-		rcu_read_unlock();
-		goto drop;
-	}
-
-	/* Latch a copy of what we need to report after we drop the
-	 * rq_lock so the completion is visible to consumers even if
-	 * a subsequent post_recv races into the same slot.
-	 */
-	{
-		u64 wr_id = slot->wr_id;
-
-		slot->used = 0;
-		qp->recv_head++;
-		qp->expected_psn = (psn + 1) & 0xffffff;
-		spin_unlock(&qp->rq_lock);
-		rcu_read_unlock();
-
-		cnuas_cq_add_entry(qp->recv_cq, qp->qp_num, wr_id,
-				    payload_len, IB_WC_SUCCESS,
-				    IB_WC_RECV);
-	}
+	rcu_read_unlock();
 
 	dev_kfree_skb_any(skb);
 	ev->consumed = 1;
