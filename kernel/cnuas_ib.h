@@ -159,6 +159,26 @@ struct cnuas_unacked_wr {
 #define CNUAS_DEFAULT_RNR_RETRY	7
 /* attr->timeout = 14 (IBA default) -> 4.096us * 2^14 = ~67 ms. */
 #define CNUAS_DEFAULT_RETRY_TIMER_MS	100
+/* Max outstanding RDMA READs per QP.  IBA allows up to 16; rxe
+ * uses 32.  We size for 16 -- enough to pipeline modest READ
+ * ladders without making the per-QP allocation huge.
+ */
+#define CNUAS_READ_INFLIGHT_SLOTS	16
+
+/*
+ * Requester-side bookkeeping for one outstanding RDMA READ.
+ * Indexed in qp->read_inflight by (psn & mask) at post_send time;
+ * looked up by the same mask when a READ_RESP arrives.
+ */
+struct cnuas_read_inflight {
+	bool valid;
+	u32 psn;		/* PSN of the READ request we sent */
+	u64 wr_id;		/* wr_id to report in the completion */
+	struct ib_umem *umem;	/* landing buffer (shared w/ caller MR) */
+	u64 mr_offset;
+	u32 length;		/* total bytes expected */
+	u32 received;		/* bytes copied so far across RESP_* */
+};
 
 struct cnuas_qp {
 	struct ib_qp ibqp;
@@ -223,6 +243,12 @@ struct cnuas_qp {
 	 *   rnr_retry_cnt_remaining -- attr->rnr_retry budget.
 	 *   min_rnr_timer_jiffies   -- min_rnr_timer (encoded into
 	 *                        the AETH we send back on RNR).
+	 *   read_in_flight     -- requester-side: outstanding RDMA
+	 *                        READ requests keyed by PSN.  Each
+	 *                        entry pins the local landing-buffer
+	 *                        MR + offset + wr_id so the matching
+	 *                        READ_RESP_* stream can copy in and
+	 *                        generate the right completion.
 	 */
 	spinlock_t unacked_lock;
 	struct list_head unacked_list;
@@ -234,6 +260,15 @@ struct cnuas_qp {
 	u8 retry_cnt_remaining;
 	u8 rnr_retry_cnt_remaining;
 	u8 min_rnr_timer;	/* IBA-encoded; 0..31 -> 655us..491ms */
+
+	/* Requester-side outstanding RDMA READs.  Power-of-two sized;
+	 * indexed by (psn & mask).  IBA RC allows max_rd_atomic
+	 * outstanding READs, default 1 -- we keep 16 slots so the
+	 * stack can pipeline modest READ ladders.
+	 */
+	struct cnuas_read_inflight *read_inflight;
+	u32 read_inflight_mask;
+	spinlock_t read_inflight_lock;
 
 	/* RCU-protected hash table linkage; readers in the RX
 	 * notifier walk the bucket without taking any per-QP lock.
