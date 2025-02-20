@@ -39,6 +39,20 @@ static void cnuas_qp_flush_unacked(struct cnuas_qp *qp,
 				    enum ib_wc_status status);
 static unsigned long cnuas_timeout_to_jiffies(u8 timeout);
 static int cnuas_send_ack(struct cnuas_qp *qp, u32 ack_psn, u8 syndrome);
+static int cnuas_register_read_inflight(struct cnuas_qp *qp,
+					 const struct ib_send_wr *wr,
+					 u32 psn);
+static int cnuas_send_read_resp(struct cnuas_qp *qp,
+				 u8 opcode, u32 resp_psn,
+				 struct ib_umem *umem, size_t mr_offset,
+				 size_t chunk_len);
+static void cnuas_rx_handle_read_req(struct cnuas_qp *qp,
+				      const struct cnuas_bth *bth,
+				      const u8 *payload, size_t payload_len);
+static void cnuas_rx_handle_read_resp(struct cnuas_qp *qp,
+				       u8 opcode,
+				       u32 resp_psn,
+				       const u8 *payload, size_t payload_len);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("PacketFive / Project Cnuas");
@@ -320,6 +334,18 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 	qp->rnr_retry_cnt_remaining = CNUAS_DEFAULT_RNR_RETRY;
 	qp->min_rnr_timer = 0;
 
+	/* Requester-side RDMA READ tracking.  Pre-allocate the slot
+	 * array so post_send / response RX never have to GFP_KERNEL
+	 * in atomic context.
+	 */
+	spin_lock_init(&qp->read_inflight_lock);
+	qp->read_inflight =
+		kcalloc(CNUAS_READ_INFLIGHT_SLOTS,
+			sizeof(*qp->read_inflight), GFP_KERNEL);
+	if (!qp->read_inflight)
+		return -ENOMEM;
+	qp->read_inflight_mask = CNUAS_READ_INFLIGHT_SLOTS - 1;
+
 	/* Receive ring: power-of-two depth so head/tail indices wrap
 	 * cleanly under (idx & (size-1)).  attr->cap.max_recv_wr of
 	 * zero is legal (SQ-only QP) and yields a NULL ring.
@@ -450,6 +476,8 @@ static int cnuas_destroy_qp(struct ib_qp *ibqp, struct ib_udata *udata)
 	 */
 	cnuas_qp_flush_unacked(qp, IB_WC_WR_FLUSH_ERR);
 	timer_shutdown_sync(&qp->retry_timer);
+	kfree(qp->read_inflight);
+	qp->read_inflight = NULL;
 
 	kfree(qp->recv_ring);
 	qp->recv_ring = NULL;
@@ -776,18 +804,37 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 	struct iphdr *iph;
 	struct udphdr *udph;
 	struct cnuas_bth *bth;
+	struct cnuas_reth *reth = NULL;
 	u8 *payload;
 	u8 *icrc;
 	u32 payload_len = 0;
+	u32 reth_len = 0;
 	u32 frame_len;
 	__be32 src_ip;
+	bool is_read_req = (opcode == CNUAS_OP_RC_RDMA_READ_REQ);
+	bool needs_reth = is_read_req || cnuas_op_is_write(opcode);
 	int i;
 
-	for (i = 0; i < wr->num_sge; i++)
-		payload_len += wr->sg_list[i].length;
+	/*
+	 * Payload sizing:
+	 *   READ_REQ -- no payload (responder generates the data).
+	 *               The local SGE describes the LANDING buffer
+	 *               and is recorded in qp->read_inflight; nothing
+	 *               travels on the wire here.
+	 *   WRITE    -- RETH + payload from local SGE.
+	 *   SEND     -- payload from local SGE, no RETH.
+	 */
+	if (!is_read_req) {
+		for (i = 0; i < wr->num_sge; i++)
+			payload_len += wr->sg_list[i].length;
+	}
 
-	if (payload_len + ETH_HLEN + sizeof(*iph) + sizeof(*udph) +
-	    CNUAS_BTH_LEN + CNUAS_ICRC_LEN > CNUAS_MAX_FRAME)
+	if (needs_reth)
+		reth_len = CNUAS_RETH_LEN;
+
+	if (payload_len + reth_len + ETH_HLEN + sizeof(*iph) +
+	    sizeof(*udph) + CNUAS_BTH_LEN + CNUAS_ICRC_LEN >
+	    CNUAS_MAX_FRAME)
 		return -EMSGSIZE;
 
 	src_ip = cnuas_select_src_ip(netdev);
@@ -795,7 +842,8 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 		return -EADDRNOTAVAIL;
 
 	frame_len = ETH_HLEN + sizeof(*iph) + sizeof(*udph) +
-		    CNUAS_BTH_LEN + payload_len + CNUAS_ICRC_LEN;
+		    CNUAS_BTH_LEN + reth_len + payload_len +
+		    CNUAS_ICRC_LEN;
 
 	skb = netdev_alloc_skb(netdev, frame_len + NET_IP_ALIGN);
 	if (!skb)
@@ -818,7 +866,8 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 	iph->ihl = 5;
 	iph->tos = qp->traffic_class;
 	iph->tot_len = htons(sizeof(*iph) + sizeof(*udph) +
-			     CNUAS_BTH_LEN + payload_len + CNUAS_ICRC_LEN);
+			     CNUAS_BTH_LEN + reth_len + payload_len +
+			     CNUAS_ICRC_LEN);
 	iph->id = 0;
 	iph->frag_off = htons(IP_DF);
 	iph->ttl = qp->hop_limit ?: 64;
@@ -831,7 +880,7 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 	udph = skb_put(skb, sizeof(*udph));
 	udph->source = htons(cnuas_udp_src_port(qp->qp_num, qp->dest_qp_num));
 	udph->dest = htons(CNUAS_ROCE_UDP_DPORT);
-	udph->len = htons(sizeof(*udph) + CNUAS_BTH_LEN +
+	udph->len = htons(sizeof(*udph) + CNUAS_BTH_LEN + reth_len +
 			  payload_len + CNUAS_ICRC_LEN);
 	udph->check = 0;	/* UDP-zero per RoCEv2 Annex; switch
 				 * does not validate.
@@ -845,6 +894,37 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 	cnuas_bth_set_psn(bth, qp->next_psn);
 	if (qp->qp_type == IB_QPT_RC)
 		cnuas_bth_set_ackreq(bth, true);
+
+	/* RETH for READ_REQ / WRITE.  rdma_wr() carries the remote
+	 * virtual address + rkey + total length the responder needs
+	 * to access its MR.
+	 */
+	if (needs_reth) {
+		const struct ib_rdma_wr *rwr = rdma_wr(wr);
+		u32 reth_length;
+
+		reth = skb_put(skb, CNUAS_RETH_LEN);
+		if (is_read_req) {
+			/* For READ_REQ the wire-level length is what
+			 * we WANT back, which equals the size of the
+			 * local landing-buffer SGE (the SGE that the
+			 * post_send caller has already validated).
+			 */
+			reth_length = wr->num_sge ?
+				      wr->sg_list[0].length : 0;
+		} else {
+			reth_length = payload_len;
+		}
+		cnuas_reth_set(reth, rwr->remote_addr, rwr->rkey,
+				reth_length);
+	}
+
+	if (is_read_req) {
+		/* No payload on the wire for READ_REQ; jump straight
+		 * to ICRC.
+		 */
+		goto fill_icrc;
+	}
 
 	/* Payload — gather SGEs into one contiguous run.  Each SGE
 	 * carries a userspace VA that we MUST NOT dereference from
@@ -877,9 +957,9 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 		payload += sge->length;
 	}
 
-	/* ICRC — Phase H1 stubs as zeros.  Phase H2 will mask the
-	 * variable IPv4/UDP/BTH fields per IBA C9-78 and compute
-	 * crc32_le() over the remainder.
+fill_icrc:
+	/* ICRC -- stubbed as zeros for now; H4 / H5 can compute it
+	 * per IBA C9-78 if any consumer starts verifying it.
 	 */
 	icrc = skb_put(skb, CNUAS_ICRC_LEN);
 	memset(icrc, 0, CNUAS_ICRC_LEN);
@@ -1023,6 +1103,166 @@ static int cnuas_send_ack(struct cnuas_qp *qp, u32 ack_psn, u8 syndrome)
 	return ret < 0 ? ret : 0;
 }
 
+/*
+ * Requester-side: register an outstanding RDMA READ.  Called from
+ * post_send when we emit a READ_REQ; matched by
+ * cnuas_rx_handle_read_resp when the responder's data stream
+ * arrives.
+ *
+ * The local SGE describes the landing buffer; resolve via the
+ * MR's umem and stash the (umem, offset, length) tuple so the
+ * RX path can sg_pcopy the bytes in without re-validating the
+ * sge each time.
+ */
+static int cnuas_register_read_inflight(struct cnuas_qp *qp,
+					 const struct ib_send_wr *wr,
+					 u32 psn)
+{
+	const struct ib_sge *sge;
+	struct cnuas_mr *mr;
+	struct cnuas_read_inflight *slot;
+	unsigned long flags;
+	u32 idx;
+
+	if (!wr->num_sge)
+		return -EINVAL;
+	sge = &wr->sg_list[0];
+	mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
+	if (!mr || !mr->umem)
+		return -EINVAL;
+	if (sge->addr < mr->iova ||
+	    sge->addr + sge->length > mr->iova + mr->length)
+		return -EINVAL;
+
+	idx = psn & qp->read_inflight_mask;
+	spin_lock_irqsave(&qp->read_inflight_lock, flags);
+	slot = &qp->read_inflight[idx];
+	if (slot->valid) {
+		spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
+		return -EBUSY;	/* slot collision -- caller throttles */
+	}
+	slot->valid = true;
+	slot->psn = psn & 0xffffff;
+	slot->wr_id = wr->wr_id;
+	slot->umem = mr->umem;
+	slot->mr_offset = sge->addr - mr->iova;
+	slot->length = sge->length;
+	slot->received = 0;
+	spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
+	return 0;
+}
+
+/*
+ * Responder side: build and emit a READ_RESP frame carrying a
+ * slice of our local MR.
+ *
+ * @opcode is one of READ_RESP_FIRST / MIDDLE / LAST / ONLY.
+ * @resp_psn is the PSN to stamp into BTH; for a multi-packet
+ *   response IBA requires consecutive PSNs starting at the
+ *   READ_REQ's PSN.
+ */
+static int cnuas_send_read_resp(struct cnuas_qp *qp,
+				 u8 opcode, u32 resp_psn,
+				 struct ib_umem *umem, size_t mr_offset,
+				 size_t chunk_len)
+{
+	struct cnuas_adapter *adapter;
+	struct net_device *netdev;
+	struct sk_buff *skb;
+	struct ethhdr *eth;
+	struct iphdr *iph;
+	struct udphdr *udph;
+	struct cnuas_bth *bth;
+	u8 *payload;
+	u8 *icrc;
+	u32 frame_len;
+	__be32 src_ip;
+	struct scatterlist *sgl;
+	unsigned int sgl_nents;
+	int copied;
+	int ret;
+
+	adapter = cnuas_net_get_primary_adapter();
+	if (!adapter)
+		return -ENETDOWN;
+	netdev = adapter->netdev;
+	if (!netif_running(netdev))
+		return -ENETDOWN;
+
+	if (chunk_len + ETH_HLEN + sizeof(*iph) + sizeof(*udph) +
+	    CNUAS_BTH_LEN + CNUAS_ICRC_LEN > CNUAS_MAX_FRAME)
+		return -EMSGSIZE;
+
+	src_ip = cnuas_select_src_ip(netdev);
+	if (!src_ip)
+		return -EADDRNOTAVAIL;
+
+	frame_len = ETH_HLEN + sizeof(*iph) + sizeof(*udph) +
+		    CNUAS_BTH_LEN + chunk_len + CNUAS_ICRC_LEN;
+
+	skb = netdev_alloc_skb(netdev, frame_len + NET_IP_ALIGN);
+	if (!skb)
+		return -ENOMEM;
+
+	skb_reserve(skb, NET_IP_ALIGN);
+	skb->dev = netdev;
+	skb->protocol = htons(ETH_P_IP);
+
+	eth = skb_put(skb, ETH_HLEN);
+	memcpy(eth->h_dest, qp->dest_mac, ETH_ALEN);
+	memcpy(eth->h_source, netdev->dev_addr, ETH_ALEN);
+	eth->h_proto = htons(ETH_P_IP);
+
+	iph = skb_put(skb, sizeof(*iph));
+	memset(iph, 0, sizeof(*iph));
+	iph->version = 4;
+	iph->ihl = 5;
+	iph->tos = qp->traffic_class;
+	iph->tot_len = htons(sizeof(*iph) + sizeof(*udph) +
+			     CNUAS_BTH_LEN + chunk_len + CNUAS_ICRC_LEN);
+	iph->id = 0;
+	iph->frag_off = htons(IP_DF);
+	iph->ttl = qp->hop_limit ?: 64;
+	iph->protocol = IPPROTO_UDP;
+	iph->saddr = src_ip;
+	iph->daddr = qp->dest_ip;
+	iph->check = ip_fast_csum((u8 *)iph, iph->ihl);
+
+	udph = skb_put(skb, sizeof(*udph));
+	udph->source = htons(cnuas_udp_src_port(qp->qp_num,
+						 qp->dest_qp_num));
+	udph->dest = htons(CNUAS_ROCE_UDP_DPORT);
+	udph->len = htons(sizeof(*udph) + CNUAS_BTH_LEN +
+			  chunk_len + CNUAS_ICRC_LEN);
+	udph->check = 0;
+
+	bth = skb_put(skb, CNUAS_BTH_LEN);
+	cnuas_bth_init(bth);
+	bth->opcode = opcode;
+	cnuas_bth_set_dqpn(bth, qp->dest_qp_num);
+	cnuas_bth_set_psn(bth, resp_psn);
+	/* READ_RESP doesn't take an explicit ACK; the requester
+	 * treats the response stream itself as the ACK.
+	 */
+	cnuas_bth_set_ackreq(bth, false);
+
+	payload = skb_put(skb, chunk_len);
+	sgl = umem->sgt_append.sgt.sgl;
+	sgl_nents = umem->sgt_append.sgt.orig_nents;
+	copied = sg_pcopy_to_buffer(sgl, sgl_nents, payload,
+				    chunk_len, mr_offset);
+	if (copied != chunk_len) {
+		kfree_skb(skb);
+		return -EIO;
+	}
+
+	icrc = skb_put(skb, CNUAS_ICRC_LEN);
+	memset(icrc, 0, CNUAS_ICRC_LEN);
+
+	ret = dev_queue_xmit(skb);
+	return ret < 0 ? ret : 0;
+}
+
 static int cnuas_post_send(struct ib_qp *ibqp,
 			    const struct ib_send_wr *wr,
 			    const struct ib_send_wr **bad_wr)
@@ -1089,15 +1329,36 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 
 		{
 			u32 psn = qp->next_psn;
-			enum ib_wc_opcode wc_op =
-				cnuas_op_is_write(opcode) ? IB_WC_RDMA_WRITE :
-							     IB_WC_SEND;
+			enum ib_wc_opcode wc_op;
+
+			if (opcode == CNUAS_OP_RC_RDMA_READ_REQ)
+				wc_op = IB_WC_RDMA_READ;
+			else if (cnuas_op_is_write(opcode))
+				wc_op = IB_WC_RDMA_WRITE;
+			else
+				wc_op = IB_WC_SEND;
 
 			ret = cnuas_build_rocev2_skb(qp, adapter, wr, opcode,
 						      &skb);
 			if (ret) {
 				*bad_wr = wr;
 				break;
+			}
+
+			/* READ_REQ: register the landing-buffer mapping
+			 * BEFORE enqueueing so the response can never
+			 * arrive into an unregistered slot.  Failure
+			 * here releases the skb and the (already
+			 * built) frame without ever touching the wire.
+			 */
+			if (opcode == CNUAS_OP_RC_RDMA_READ_REQ) {
+				ret = cnuas_register_read_inflight(qp, wr,
+								    psn);
+				if (ret) {
+					kfree_skb(skb);
+					*bad_wr = wr;
+					break;
+				}
 			}
 
 			ret = cnuas_qp_enqueue_unacked(qp, psn, wr->wr_id,
@@ -1377,6 +1638,193 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 	return 0;
 }
 
+/*
+ * Responder side: an RDMA READ request arrived.  Parse the RETH,
+ * look up the MR for rkey, generate the matching READ_RESP stream
+ * back to the requester.
+ *
+ * Single-packet path only for now -- responses larger than one
+ * MTU are split with READ_RESP_FIRST / MIDDLE / LAST chunks.
+ * Picks a chunk size that fits inside CNUAS_MAX_FRAME minus
+ * headers; for the common single-MR-pingpong / ib_read_lat case
+ * this is one frame with opcode READ_RESP_ONLY.
+ */
+static void cnuas_rx_handle_read_req(struct cnuas_qp *qp,
+				      const struct cnuas_bth *bth,
+				      const u8 *payload, size_t payload_len)
+{
+	struct cnuas_dev *dev = qp->dev;
+	const struct cnuas_reth *reth;
+	struct cnuas_mr *mr;
+	u64 va;
+	u32 rkey;
+	u32 dma_length;
+	u32 req_psn;
+	u32 sent;
+	const u32 max_chunk = CNUAS_MAX_FRAME - ETH_HLEN -
+			      sizeof(struct iphdr) -
+			      sizeof(struct udphdr) -
+			      CNUAS_BTH_LEN - CNUAS_ICRC_LEN;
+
+	if (payload_len < CNUAS_RETH_LEN)
+		return;
+	reth = (const struct cnuas_reth *)payload;
+	va = cnuas_reth_get_va(reth);
+	rkey = cnuas_reth_get_rkey(reth);
+	dma_length = cnuas_reth_get_dma_length(reth);
+	req_psn = cnuas_bth_get_psn(bth);
+
+	mr = xa_load(&dev->mr_xa, rkey);
+	if (!mr || mr->rkey != rkey || !mr->umem) {
+		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
+		return;
+	}
+	if (va < mr->iova || va + dma_length > mr->iova + mr->length) {
+		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
+		return;
+	}
+
+	/* Walk the requested range chunk-by-chunk, picking opcodes
+	 * per IBA C9-?? : ONLY for single-frame, otherwise
+	 * FIRST + N*MIDDLE + LAST.  PSN starts at req_psn and
+	 * increments by one per response packet.
+	 */
+	sent = 0;
+	while (sent < dma_length) {
+		u32 chunk = min_t(u32, dma_length - sent, max_chunk);
+		u8 opcode;
+		u32 psn = (req_psn + sent / max_chunk) & 0xffffff;
+		int ret;
+
+		if (dma_length <= max_chunk) {
+			opcode = CNUAS_OP_RC_RDMA_READ_RESP_ONLY;
+		} else if (sent == 0) {
+			opcode = CNUAS_OP_RC_RDMA_READ_RESP_FIRST;
+		} else if (sent + chunk >= dma_length) {
+			opcode = CNUAS_OP_RC_RDMA_READ_RESP_LAST;
+		} else {
+			opcode = CNUAS_OP_RC_RDMA_READ_RESP_MIDDLE;
+		}
+
+		ret = cnuas_send_read_resp(qp, opcode, psn,
+					    mr->umem,
+					    (va - mr->iova) + sent,
+					    chunk);
+		if (ret) {
+			cnuas_send_ack(qp, req_psn,
+					CNUAS_AETH_NAK_RKEY);
+			return;
+		}
+		sent += chunk;
+	}
+}
+
+/*
+ * Requester side: an RDMA READ response arrived.  Find the
+ * matching in-flight slot by PSN; copy the payload into the
+ * landing buffer; on FIRST/MIDDLE just accumulate, on
+ * LAST/ONLY post the completion and free the slot.
+ *
+ * The READ_RESP stream uses consecutive PSNs starting at the
+ * READ_REQ's PSN; the requester-side slot is keyed by that
+ * REQ PSN (slot->psn) so we look up via the small slot table
+ * matching slot->psn against (resp_psn - chunks_already_seen).
+ */
+static void cnuas_rx_handle_read_resp(struct cnuas_qp *qp,
+				       u8 opcode,
+				       u32 resp_psn,
+				       const u8 *payload, size_t payload_len)
+{
+	struct cnuas_read_inflight *slot = NULL;
+	struct scatterlist *sgl;
+	unsigned int sgl_nents;
+	unsigned long flags;
+	u32 i;
+	int copied;
+	bool last;
+	u32 req_psn = 0;
+	bool complete = false;
+	enum ib_wc_status status = IB_WC_SUCCESS;
+
+	last = (opcode == CNUAS_OP_RC_RDMA_READ_RESP_LAST ||
+		opcode == CNUAS_OP_RC_RDMA_READ_RESP_ONLY);
+
+	spin_lock_irqsave(&qp->read_inflight_lock, flags);
+	/* RESP_ONLY / RESP_FIRST: resp_psn == slot->psn.
+	 * RESP_MIDDLE / RESP_LAST: pick the slot whose received != 0
+	 * (the in-progress READ).  At most one in-progress READ
+	 * per inflight ladder because IBA requires READs complete
+	 * in order on the wire.
+	 */
+	if (opcode == CNUAS_OP_RC_RDMA_READ_RESP_ONLY ||
+	    opcode == CNUAS_OP_RC_RDMA_READ_RESP_FIRST) {
+		u32 idx = resp_psn & qp->read_inflight_mask;
+		struct cnuas_read_inflight *cand = &qp->read_inflight[idx];
+
+		if (cand->valid && cand->psn == resp_psn)
+			slot = cand;
+	} else {
+		for (i = 0; i <= qp->read_inflight_mask; i++) {
+			struct cnuas_read_inflight *cand =
+				&qp->read_inflight[i];
+
+			if (cand->valid && cand->received > 0) {
+				slot = cand;
+				break;
+			}
+		}
+	}
+	if (!slot) {
+		spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
+		return;
+	}
+
+	if (slot->received + payload_len > slot->length) {
+		status = IB_WC_REM_OP_ERR;
+		complete = true;
+		goto finish;
+	}
+
+	sgl = slot->umem->sgt_append.sgt.sgl;
+	sgl_nents = slot->umem->sgt_append.sgt.orig_nents;
+	copied = sg_pcopy_from_buffer(sgl, sgl_nents,
+				      (void *)payload, payload_len,
+				      slot->mr_offset + slot->received);
+	if (copied != payload_len) {
+		status = IB_WC_REM_OP_ERR;
+		complete = true;
+		goto finish;
+	}
+	slot->received += payload_len;
+
+	if (last)
+		complete = true;
+
+finish:
+	if (complete) {
+		req_psn = slot->psn;
+		slot->valid = false;
+	}
+	spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
+
+	if (complete) {
+		/* The unacked READ_REQ already carries
+		 * wc_opcode = IB_WC_RDMA_READ; absorb_ack generates
+		 * the single user-visible completion.  Don't call
+		 * cnuas_cq_add_entry here -- that would double-
+		 * complete the WR and break perftest / libibverbs
+		 * (ccnt advances twice per send).
+		 *
+		 * On remote-op error pass NAK so absorb_ack tags
+		 * the CQE with IB_WC_REM_OP_ERR.
+		 */
+		u8 syn = (status == IB_WC_SUCCESS) ?
+			 CNUAS_AETH_ACK_OK :
+			 CNUAS_AETH_NAK_RKEY;
+		cnuas_qp_absorb_ack(qp, req_psn, syn);
+	}
+}
+
 static int cnuas_rocev2_rx(struct notifier_block *nb,
 			    unsigned long val, void *p)
 {
@@ -1472,10 +1920,15 @@ static int cnuas_rocev2_rx(struct notifier_block *nb,
 
 	if (opcode == CNUAS_OP_RC_ACK) {
 		cnuas_rx_handle_ack(qp, bth, payload, payload_len);
+	} else if (opcode == CNUAS_OP_RC_RDMA_READ_REQ) {
+		cnuas_rx_handle_read_req(qp, bth, payload, payload_len);
+	} else if (cnuas_op_is_read_resp(opcode)) {
+		cnuas_rx_handle_read_resp(qp, opcode, psn, payload,
+					   payload_len);
 	} else if (cnuas_op_is_send(opcode) || cnuas_op_is_write(opcode)) {
 		cnuas_rx_handle_data(qp, bth, payload, payload_len, psn);
 	} else {
-		/* READ_REQ / READ_RESP handlers are a separate change. */
+		/* Unknown opcode: drop silently for now. */
 	}
 	rcu_read_unlock();
 
