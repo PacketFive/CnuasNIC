@@ -151,6 +151,11 @@ struct cnuas_unacked_wr {
 	u64 wr_id;		/* completion wr_id                 */
 	u32 byte_len;
 	enum ib_wc_opcode wc_opcode;
+	bool signaled;		/* WR carried IB_SEND_SIGNALED, or
+				 * sq_sig_all was set on the QP --
+				 * absorb_ack only emits CQEs for
+				 * signaled WRs.
+				 */
 	struct sk_buff *tx_skb_template;	/* cloned each retransmit */
 };
 
@@ -260,6 +265,7 @@ struct cnuas_qp {
 	u8 retry_cnt_remaining;
 	u8 rnr_retry_cnt_remaining;
 	u8 min_rnr_timer;	/* IBA-encoded; 0..31 -> 655us..491ms */
+	bool sq_sig_all;	/* QP-wide signaled-all from create_qp */
 
 	/* Requester-side outstanding RDMA READs.  Power-of-two sized;
 	 * indexed by (psn & mask).  IBA RC allows max_rd_atomic

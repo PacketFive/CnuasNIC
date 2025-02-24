@@ -318,14 +318,24 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 	 * Retry parameters get their real values from modify_qp(RTS);
 	 * apply defaults now so an early send (illegal but defensive)
 	 * doesn't divide by zero.
+	 *
+	 * Send window keeps 2x the consumer's max_send_wr in flight.
+	 * Userspace already throttles its own in-flight count to
+	 * tx_depth; our larger window absorbs the natural drift
+	 * between when we retire an unacked entry (ACK absorbed)
+	 * and when userspace's poll_cq actually observes the CQE.
+	 * Without that headroom perftest's bandwidth tests (which
+	 * sit exactly at scnt-ccnt == tx_depth) hit ENOMEM at the
+	 * race boundary.
 	 */
 	spin_lock_init(&qp->unacked_lock);
 	INIT_LIST_HEAD(&qp->unacked_list);
 	qp->unacked_count = 0;
 	qp->max_send_window = attr->cap.max_send_wr ?
-			      min_t(u32, attr->cap.max_send_wr,
-				    CNUAS_DEFAULT_SEND_WINDOW * 4) :
+			      min_t(u32, attr->cap.max_send_wr * 2u,
+				    CNUAS_MAX_QP_WR) :
 			      CNUAS_DEFAULT_SEND_WINDOW;
+	qp->sq_sig_all = (attr->sq_sig_type == IB_SIGNAL_ALL_WR);
 	qp->last_acked_psn = 0;
 	timer_setup(&qp->retry_timer, cnuas_qp_retransmit_timer_fn, 0);
 	qp->retry_timer_jiffies =
@@ -621,6 +631,16 @@ static void cnuas_qp_absorb_ack(struct cnuas_qp *qp, u32 ack_psn,
 		qp->unacked_count--;
 		qp->last_acked_psn = u->psn;
 	}
+	if (!nak && !list_empty(&to_complete)) {
+		/* IBA C9-149: a successful ACK resets the requester's
+		 * retry counter.  Without this the budget decays
+		 * monotonically and any sustained workload eventually
+		 * trips IB_WC_RETRY_EXC_ERR even on a perfectly
+		 * healthy link.
+		 */
+		qp->retry_cnt_remaining = CNUAS_DEFAULT_RETRY_CNT;
+		qp->rnr_retry_cnt_remaining = CNUAS_DEFAULT_RNR_RETRY;
+	}
 	if (list_empty(&qp->unacked_list))
 		timer_delete(&qp->retry_timer);
 	spin_unlock_irqrestore(&qp->unacked_lock, flags);
@@ -628,8 +648,22 @@ static void cnuas_qp_absorb_ack(struct cnuas_qp *qp, u32 ack_psn,
 	list_for_each_entry_safe(u, tmp, &to_complete, list) {
 		enum ib_wc_status status = nak ? IB_WC_REM_OP_ERR :
 					        IB_WC_SUCCESS;
-		cnuas_cq_add_entry(qp->send_cq, qp->qp_num, u->wr_id,
-				    u->byte_len, status, u->wc_opcode);
+		/* Honor IB_SEND_SIGNALED / QP sq_sig_all: only emit
+		 * a CQE for WRs the consumer actually wants
+		 * completed.  Unsignaled WRs free their tracking
+		 * node silently -- the SQ ring slot is "free" the
+		 * moment the WR is reliably delivered (ACK absorbed).
+		 *
+		 * This is what perftest's --cq-mod path needs:
+		 * ib_write_bw / ib_send_bw post 100 unsignaled WRs
+		 * for every 1 signaled WR; if we emit CQEs for all
+		 * 100 we overflow the consumer's CQ ring (sized for
+		 * cq-mod batches, not raw WR count).
+		 */
+		if (u->signaled || status != IB_WC_SUCCESS)
+			cnuas_cq_add_entry(qp->send_cq, qp->qp_num,
+					    u->wr_id, u->byte_len,
+					    status, u->wc_opcode);
 		list_del(&u->list);
 		if (u->tx_skb_template)
 			kfree_skb(u->tx_skb_template);
@@ -651,6 +685,7 @@ static void cnuas_qp_absorb_ack(struct cnuas_qp *qp, u32 ack_psn,
 static int cnuas_qp_enqueue_unacked(struct cnuas_qp *qp,
 				     u32 psn, u64 wr_id, u32 byte_len,
 				     enum ib_wc_opcode wc_opcode,
+				     bool signaled,
 				     struct sk_buff *skb)
 {
 	struct cnuas_unacked_wr *u;
@@ -664,6 +699,7 @@ static int cnuas_qp_enqueue_unacked(struct cnuas_qp *qp,
 	u->wr_id = wr_id;
 	u->byte_len = byte_len;
 	u->wc_opcode = wc_opcode;
+	u->signaled = signaled;
 	u->tx_skb_template = skb_clone(skb, GFP_ATOMIC);
 	if (!u->tx_skb_template) {
 		kfree(u);
@@ -1330,6 +1366,8 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 		{
 			u32 psn = qp->next_psn;
 			enum ib_wc_opcode wc_op;
+			bool signaled = qp->sq_sig_all ||
+					(wr->send_flags & IB_SEND_SIGNALED);
 
 			if (opcode == CNUAS_OP_RC_RDMA_READ_REQ)
 				wc_op = IB_WC_RDMA_READ;
@@ -1359,11 +1397,19 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 					*bad_wr = wr;
 					break;
 				}
+				/* perftest's ib_read_lat/bw rely on a
+				 * completion for EVERY READ even when
+				 * the WR carries no IB_SEND_SIGNALED;
+				 * IBA mandates this because the local
+				 * landing buffer can't be reused until
+				 * the response data is in it.
+				 */
+				signaled = true;
 			}
 
 			ret = cnuas_qp_enqueue_unacked(qp, psn, wr->wr_id,
 							payload_len, wc_op,
-							skb);
+							signaled, skb);
 			if (ret) {
 				kfree_skb(skb);
 				*bad_wr = wr;
@@ -1564,6 +1610,10 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 	u32 idx;
 	int ret;
 	bool ack_req = !!(be32_to_cpu(bth->apsn) & 0x80000000u);
+	bool is_write = cnuas_op_is_write(bth->opcode);
+	bool is_write_imm =
+		(bth->opcode == CNUAS_OP_RC_RDMA_WRITE_ONLY_IMM) ||
+		(bth->opcode == CNUAS_OP_RC_RDMA_WRITE_LAST_IMM);
 	u32 expected;
 	s32 delta;
 
@@ -1585,7 +1635,90 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 		return 0;
 	}
 
-	/* In-order data frame; deliver. */
+	if (is_write) {
+		/* RDMA WRITE: the BTH is immediately followed by
+		 * a RETH that names the destination (va, rkey,
+		 * dma_length).  No recv WQE is consumed unless
+		 * IMM is present (handled below).
+		 *
+		 * Multi-packet WRITE (FIRST + N*MIDDLE + LAST)
+		 * carries RETH only on the FIRST frame; we'd need
+		 * to stash (va, rkey) on the QP for the rest.
+		 * Phase H3 ships the single-packet (WRITE_ONLY /
+		 * WRITE_ONLY_IMM) path; multi-packet is a future
+		 * extension.
+		 */
+		struct cnuas_dev *dev = qp->dev;
+		const struct cnuas_reth *reth;
+		struct cnuas_mr *mr;
+		u64 va;
+		u32 rkey, dma_length;
+		size_t data_off;
+
+		if (payload_len < CNUAS_RETH_LEN) {
+			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+			return 0;
+		}
+		reth = (const struct cnuas_reth *)payload;
+		va = cnuas_reth_get_va(reth);
+		rkey = cnuas_reth_get_rkey(reth);
+		dma_length = cnuas_reth_get_dma_length(reth);
+		data_off = CNUAS_RETH_LEN;
+
+		mr = xa_load(&dev->mr_xa, rkey);
+		if (!mr || mr->rkey != rkey || !mr->umem) {
+			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+			return 0;
+		}
+		if (va < mr->iova ||
+		    va + dma_length > mr->iova + mr->length) {
+			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+			return 0;
+		}
+		if (payload_len < data_off + dma_length) {
+			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+			return 0;
+		}
+
+		sgl = mr->umem->sgt_append.sgt.sgl;
+		sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
+		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
+					   (void *)(payload + data_off),
+					   dma_length, va - mr->iova);
+		if (ret != dma_length) {
+			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+			return 0;
+		}
+		qp->expected_psn = (psn + 1) & 0xffffff;
+
+		/* WRITE_WITH_IMM consumes one recv WQE for the
+		 * immediate-data completion; plain WRITE does not.
+		 */
+		if (is_write_imm) {
+			spin_lock(&qp->rq_lock);
+			if (qp->recv_head != qp->recv_tail) {
+				idx = qp->recv_head &
+				      (qp->recv_ring_size - 1);
+				slot = &qp->recv_ring[idx];
+				wr_id = slot->wr_id;
+				slot->used = 0;
+				qp->recv_head++;
+				spin_unlock(&qp->rq_lock);
+				cnuas_cq_add_entry(qp->recv_cq, qp->qp_num,
+						    wr_id, dma_length,
+						    IB_WC_SUCCESS,
+						    IB_WC_RECV_RDMA_WITH_IMM);
+			} else {
+				spin_unlock(&qp->rq_lock);
+			}
+		}
+
+		if (ack_req)
+			cnuas_send_ack(qp, psn, CNUAS_AETH_ACK_OK);
+		return 0;
+	}
+
+	/* In-order SEND data frame; deliver into a recv WQE. */
 	spin_lock(&qp->rq_lock);
 	if (qp->recv_head == qp->recv_tail) {
 		spin_unlock(&qp->rq_lock);
