@@ -62,9 +62,51 @@ enum {
 	CNUAS_OP_RC_RDMA_READ_RESP_LAST   = 0x0f,
 	CNUAS_OP_RC_RDMA_READ_RESP_ONLY   = 0x10,
 	CNUAS_OP_RC_ACK		= 0x11,
+	/*
+	 * RC atomic family (IBA §9.4.5).  Both atomic requests carry
+	 * a 28-byte AtomicETH after BTH and no payload; the
+	 * responder replies with ATOMIC_ACK which carries an 8-byte
+	 * AtomicAckETH (the original value at the target VA, before
+	 * the operation took effect).
+	 */
+	CNUAS_OP_RC_ATOMIC_ACK		= 0x12,
+	CNUAS_OP_RC_CMP_AND_SWAP	= 0x13,
+	CNUAS_OP_RC_FETCH_AND_ADD	= 0x14,
 	CNUAS_OP_UD_SEND_ONLY		= 0x64,
 	CNUAS_OP_UD_SEND_ONLY_IMM	= 0x65,
 };
+
+/*
+ * Atomic Extended Transport Header (IBA §9.5.5) -- 28 bytes,
+ * follows BTH for RC ATOMIC_CMP_AND_SWAP and ATOMIC_FETCH_AND_ADD.
+ *
+ *   va             8 bytes  remote virtual address of the target u64
+ *   rkey           4 bytes  remote key authorising the access
+ *   swap_or_add    8 bytes  new value (cmpswap) or addend (fetchadd)
+ *   compare        8 bytes  compare operand; ignored for fetchadd
+ *                            (sender SHOULD zero it but we don't enforce)
+ */
+struct cnuas_atomic_eth {
+	__be64 va;
+	__be32 rkey;
+	__be64 swap_or_add;
+	__be64 compare;
+} __packed;
+
+#define CNUAS_ATOMIC_ETH_LEN	sizeof(struct cnuas_atomic_eth)
+
+/*
+ * AtomicAck Extended Transport Header (IBA §9.5.6) -- 8 bytes,
+ * follows AETH for RC ATOMIC_ACK frames.  Carries the value that
+ * was at the target VA immediately before the responder applied
+ * the operation (so the requester's local SGE receives the
+ * pre-image, matching libibverbs / mlx5 semantics).
+ */
+struct cnuas_atomic_ack_eth {
+	__be64 original_remote_data;
+} __packed;
+
+#define CNUAS_ATOMIC_ACK_ETH_LEN	sizeof(struct cnuas_atomic_ack_eth)
 
 /* Field-accessor helpers.  Inline so the BTH header lives in the
  * skb data area and we can poke fields without an extra copy.
@@ -230,6 +272,55 @@ static inline void cnuas_reth_set(struct cnuas_reth *r, u64 va,
 	r->dma_length = cpu_to_be32(dma_length);
 }
 
+/*
+ * AtomicETH accessors.  Atomic ops live entirely in this 28-byte
+ * header; there's no payload on either request or ack (the ack
+ * carries the pre-image in AtomicAckETH).
+ */
+static inline u64 cnuas_atomic_eth_get_va(const struct cnuas_atomic_eth *a)
+{
+	return be64_to_cpu(a->va);
+}
+
+static inline u32 cnuas_atomic_eth_get_rkey(const struct cnuas_atomic_eth *a)
+{
+	return be32_to_cpu(a->rkey);
+}
+
+static inline u64
+cnuas_atomic_eth_get_swap_or_add(const struct cnuas_atomic_eth *a)
+{
+	return be64_to_cpu(a->swap_or_add);
+}
+
+static inline u64
+cnuas_atomic_eth_get_compare(const struct cnuas_atomic_eth *a)
+{
+	return be64_to_cpu(a->compare);
+}
+
+static inline void cnuas_atomic_eth_set(struct cnuas_atomic_eth *a,
+					 u64 va, u32 rkey,
+					 u64 swap_or_add, u64 compare)
+{
+	a->va = cpu_to_be64(va);
+	a->rkey = cpu_to_be32(rkey);
+	a->swap_or_add = cpu_to_be64(swap_or_add);
+	a->compare = cpu_to_be64(compare);
+}
+
+static inline u64
+cnuas_atomic_ack_eth_get(const struct cnuas_atomic_ack_eth *a)
+{
+	return be64_to_cpu(a->original_remote_data);
+}
+
+static inline void
+cnuas_atomic_ack_eth_set(struct cnuas_atomic_ack_eth *a, u64 val)
+{
+	a->original_remote_data = cpu_to_be64(val);
+}
+
 /* Convenience predicates over a BTH opcode. */
 static inline bool cnuas_op_is_read_resp(u8 op)
 {
@@ -248,11 +339,24 @@ static inline bool cnuas_op_is_write(u8 op)
 	       op <= CNUAS_OP_RC_RDMA_WRITE_ONLY_IMM;
 }
 
+static inline bool cnuas_op_is_atomic_req(u8 op)
+{
+	return op == CNUAS_OP_RC_CMP_AND_SWAP ||
+	       op == CNUAS_OP_RC_FETCH_AND_ADD;
+}
+
 static inline bool cnuas_op_carries_payload(u8 op)
 {
-	/* Everything except bare ACK/NAK and READ_REQ carries data. */
+	/* Frames whose entire information lives in the headers:
+	 * bare ACK/NAK (AETH only), READ_REQ (RETH only),
+	 * atomic requests (AtomicETH only), atomic ack
+	 * (AETH + AtomicAckETH).
+	 */
 	return op != CNUAS_OP_RC_ACK &&
-	       op != CNUAS_OP_RC_RDMA_READ_REQ;
+	       op != CNUAS_OP_RC_RDMA_READ_REQ &&
+	       op != CNUAS_OP_RC_CMP_AND_SWAP &&
+	       op != CNUAS_OP_RC_FETCH_AND_ADD &&
+	       op != CNUAS_OP_RC_ATOMIC_ACK;
 }
 
 #endif /* CNUAS_PROTO_H */
