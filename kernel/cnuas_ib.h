@@ -110,6 +110,7 @@ struct cnuas_cq {
 	u32 num_entries;
 	u32 head;
 	u32 tail;
+	u32 overruns;          /* # CQEs dropped due to ring full */
 };
 
 enum cnuas_qp_state {
@@ -164,20 +165,39 @@ struct cnuas_unacked_wr {
 #define CNUAS_DEFAULT_RNR_RETRY	7
 /* attr->timeout = 14 (IBA default) -> 4.096us * 2^14 = ~67 ms. */
 #define CNUAS_DEFAULT_RETRY_TIMER_MS	100
-/* Max outstanding RDMA READs per QP.  IBA allows up to 16; rxe
- * uses 32.  We size for 16 -- enough to pipeline modest READ
- * ladders without making the per-QP allocation huge.
+/* Max outstanding RDMA READs / atomics per QP.  IBA allows up to
+ * 256 in the extended spec; rxe uses 32 by default but caps higher.
+ * We size for 1024 so perftest's ib_atomic_bw (which posts a deep
+ * burst back-to-back under sq_lock before yielding to NAPI, so any
+ * slot wrap before the in-flight atomic_acks land surfaces as
+ * EBUSY -> "Couldn't post send") has plenty of headroom.  Cost is
+ * just memory: 64 bytes/slot * 1024 = 64 KiB per QP.
  */
-#define CNUAS_READ_INFLIGHT_SLOTS	16
+#define CNUAS_READ_INFLIGHT_SLOTS	1024
 
 /*
- * Requester-side bookkeeping for one outstanding RDMA READ.
- * Indexed in qp->read_inflight by (psn & mask) at post_send time;
- * looked up by the same mask when a READ_RESP arrives.
+ * Requester-side bookkeeping for one outstanding RDMA READ or
+ * atomic op.  Indexed in qp->read_inflight by (psn & mask) at
+ * post_send time; looked up by the same mask when the response
+ * (READ_RESP_* or ATOMIC_ACK) arrives.
+ *
+ * The struct is shared between READ and atomic because both
+ * carry the same requester-side state (where to land the
+ * returned data, what wr_id + wc_opcode to report) and they
+ * collide neither in PSN nor in slot index -- the table is
+ * sized larger than any reasonable in-flight count for either.
  */
+enum cnuas_inflight_kind {
+	CNUAS_INFLIGHT_NONE = 0,
+	CNUAS_INFLIGHT_READ,
+	CNUAS_INFLIGHT_ATOMIC_CMP_SWP,
+	CNUAS_INFLIGHT_ATOMIC_FETCH_ADD,
+};
+
 struct cnuas_read_inflight {
 	bool valid;
-	u32 psn;		/* PSN of the READ request we sent */
+	u8 kind;			/* enum cnuas_inflight_kind */
+	u32 psn;		/* PSN of the request we sent */
 	u64 wr_id;		/* wr_id to report in the completion */
 	struct ib_umem *umem;	/* landing buffer (shared w/ caller MR) */
 	u64 mr_offset;
@@ -259,6 +279,10 @@ struct cnuas_qp {
 	struct list_head unacked_list;
 	u32 unacked_count;
 	u32 max_send_window;
+	u32 in_flight_wrs;       /* count of WRs awaiting completion,
+				  * regardless of fragment count.  This
+				  * is what the consumer's tx_depth /
+				  * max_send_wr really throttles. */
 	u32 last_acked_psn;
 	struct timer_list retry_timer;
 	unsigned long retry_timer_jiffies;
@@ -266,6 +290,39 @@ struct cnuas_qp {
 	u8 rnr_retry_cnt_remaining;
 	u8 min_rnr_timer;	/* IBA-encoded; 0..31 -> 655us..491ms */
 	bool sq_sig_all;	/* QP-wide signaled-all from create_qp */
+
+	/* Path MTU in bytes.  Latched from attr->path_mtu at
+	 * modify_qp(RTR); defaults to 4096 at create_qp.  Caps the
+	 * per-fragment BTH payload on TX so that any single wire frame
+	 * (header + payload + trailing ICRC) fits within the underlying
+	 * netdev's MTU AND within the IB spec's MTU ladder
+	 * (256/512/1024/2048/4096).  WR payloads larger than this get
+	 * fragmented into FIRST + N*MIDDLE + LAST sequences.
+	 */
+	u32 path_mtu_bytes;
+
+	/* Responder-side state for in-progress multi-packet message.
+	 * IBA RC guarantees in-order delivery so we never assemble
+	 * more than one message at a time per QP.  Updated on
+	 * SEND_FIRST / WRITE_FIRST, accumulates across MIDDLEs,
+	 * cleared on LAST.  On hard error (NAK / OOSEQ) we clear
+	 * eagerly so a retransmit can re-establish.
+	 */
+	struct {
+		bool active;
+		bool is_send;          /* false = write */
+		bool wants_imm;        /* LAST_IMM expected -> RECV_RDMA_WITH_IMM */
+		/* SEND only: */
+		u64 wr_id;
+		/* WRITE only: */
+		u32 rkey;
+		/* Common (resolved at FIRST, valid through LAST): */
+		struct ib_umem *umem;
+		u64 base_mr_offset;    /* where the message lands in the umem */
+		u32 expected_total;    /* total bytes (RETH for WRITE,
+				        * recv WQE length for SEND) */
+		u32 received;          /* bytes copied so far */
+	} rx_msg;
 
 	/* Requester-side outstanding RDMA READs.  Power-of-two sized;
 	 * indexed by (psn & mask).  IBA RC allows max_rd_atomic
