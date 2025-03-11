@@ -212,6 +212,7 @@ static int cnuas_create_cq(struct ib_cq *ibcq,
 	cq->num_entries = num_entries;
 	cq->head = 0;
 	cq->tail = 0;
+	cq->overruns = 0;
 	spin_lock_init(&cq->lock);
 
 	return 0;
@@ -709,6 +710,8 @@ static int cnuas_qp_enqueue_unacked(struct cnuas_qp *qp,
 	spin_lock_irqsave(&qp->unacked_lock, flags);
 	list_add_tail(&u->list, &qp->unacked_list);
 	qp->unacked_count++;
+	if (signaled)
+		qp->in_flight_wrs++;
 	/*
 	 * (Re-)arm the retry timer.  mod_timer is idempotent; if it
 	 * was already armed we just bump the deadline, matching the
@@ -828,10 +831,42 @@ static unsigned long cnuas_timeout_to_jiffies(u8 timeout)
 	return usecs_to_jiffies(us);
 }
 
+/*
+ * Build a single RoCEv2 frame.
+ *
+ * Phase H5 (multi-packet) refactor: this function emits exactly one
+ * BTH-bearing frame at a specific @psn carrying @chunk_len bytes
+ * sliced out of the consumer's SGE list starting at @sge_offset.
+ * Fragmentation is the caller's responsibility (see cnuas_post_send,
+ * which loops over fragments until the WR is fully scheduled).
+ *
+ * Frame shape:
+ *
+ *   [eth] [ip4] [udp] [bth] [reth?] [payload] [icrc]
+ *
+ * @opcode      RC opcode for this fragment (FIRST/MIDDLE/LAST/ONLY).
+ * @psn         24-bit PSN to stamp into BTH.
+ * @include_reth For WRITE this is true ONLY on FIRST/ONLY (per IBA);
+ *               for READ_REQ it's always true and the caller passes
+ *               @chunk_len = 0 since READ_REQ has no payload.
+ * @reth_addr/rkey/length used only when include_reth is true.
+ * @sge_offset  How far into the concatenated SGE data the slice starts.
+ * @chunk_len   Bytes of payload to copy from the SGEs into this frame.
+ * @set_ackreq  IBA C9-149 mode: ACK request flag on this BTH.  Set
+ *              true on LAST/ONLY and on every solicited-event WR;
+ *              cleared on FIRST/MIDDLE to spare the responder one ACK
+ *              per non-final fragment (it still tracks expected_psn
+ *              and will NAK gaps).
+ */
 static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 				   struct cnuas_adapter *adapter,
 				   const struct ib_send_wr *wr,
-				   u8 opcode,
+				   u8 opcode, u32 psn,
+				   bool include_reth,
+				   u64 reth_addr, u32 reth_rkey,
+				   u32 reth_length,
+				   u32 sge_offset, u32 chunk_len,
+				   bool set_ackreq,
 				   struct sk_buff **out_skb)
 {
 	struct net_device *netdev = adapter->netdev;
@@ -843,32 +878,12 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 	struct cnuas_reth *reth = NULL;
 	u8 *payload;
 	u8 *icrc;
-	u32 payload_len = 0;
-	u32 reth_len = 0;
+	u32 reth_len = include_reth ? CNUAS_RETH_LEN : 0;
 	u32 frame_len;
 	__be32 src_ip;
-	bool is_read_req = (opcode == CNUAS_OP_RC_RDMA_READ_REQ);
-	bool needs_reth = is_read_req || cnuas_op_is_write(opcode);
 	int i;
 
-	/*
-	 * Payload sizing:
-	 *   READ_REQ -- no payload (responder generates the data).
-	 *               The local SGE describes the LANDING buffer
-	 *               and is recorded in qp->read_inflight; nothing
-	 *               travels on the wire here.
-	 *   WRITE    -- RETH + payload from local SGE.
-	 *   SEND     -- payload from local SGE, no RETH.
-	 */
-	if (!is_read_req) {
-		for (i = 0; i < wr->num_sge; i++)
-			payload_len += wr->sg_list[i].length;
-	}
-
-	if (needs_reth)
-		reth_len = CNUAS_RETH_LEN;
-
-	if (payload_len + reth_len + ETH_HLEN + sizeof(*iph) +
+	if (chunk_len + reth_len + ETH_HLEN + sizeof(*iph) +
 	    sizeof(*udph) + CNUAS_BTH_LEN + CNUAS_ICRC_LEN >
 	    CNUAS_MAX_FRAME)
 		return -EMSGSIZE;
@@ -878,7 +893,7 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 		return -EADDRNOTAVAIL;
 
 	frame_len = ETH_HLEN + sizeof(*iph) + sizeof(*udph) +
-		    CNUAS_BTH_LEN + reth_len + payload_len +
+		    CNUAS_BTH_LEN + reth_len + chunk_len +
 		    CNUAS_ICRC_LEN;
 
 	skb = netdev_alloc_skb(netdev, frame_len + NET_IP_ALIGN);
@@ -902,7 +917,7 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 	iph->ihl = 5;
 	iph->tos = qp->traffic_class;
 	iph->tot_len = htons(sizeof(*iph) + sizeof(*udph) +
-			     CNUAS_BTH_LEN + reth_len + payload_len +
+			     CNUAS_BTH_LEN + reth_len + chunk_len +
 			     CNUAS_ICRC_LEN);
 	iph->id = 0;
 	iph->frag_off = htons(IP_DF);
@@ -917,7 +932,7 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 	udph->source = htons(cnuas_udp_src_port(qp->qp_num, qp->dest_qp_num));
 	udph->dest = htons(CNUAS_ROCE_UDP_DPORT);
 	udph->len = htons(sizeof(*udph) + CNUAS_BTH_LEN + reth_len +
-			  payload_len + CNUAS_ICRC_LEN);
+			  chunk_len + CNUAS_ICRC_LEN);
 	udph->check = 0;	/* UDP-zero per RoCEv2 Annex; switch
 				 * does not validate.
 				 */
@@ -927,75 +942,93 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 	cnuas_bth_init(bth);
 	bth->opcode = opcode;
 	cnuas_bth_set_dqpn(bth, qp->dest_qp_num);
-	cnuas_bth_set_psn(bth, qp->next_psn);
+	cnuas_bth_set_psn(bth, psn);
 	if (qp->qp_type == IB_QPT_RC)
-		cnuas_bth_set_ackreq(bth, true);
+		cnuas_bth_set_ackreq(bth, set_ackreq);
 
-	/* RETH for READ_REQ / WRITE.  rdma_wr() carries the remote
-	 * virtual address + rkey + total length the responder needs
-	 * to access its MR.
-	 */
-	if (needs_reth) {
-		const struct ib_rdma_wr *rwr = rdma_wr(wr);
-		u32 reth_length;
-
+	/* RETH: for WRITE only on FIRST/ONLY; for READ_REQ always. */
+	if (include_reth) {
 		reth = skb_put(skb, CNUAS_RETH_LEN);
-		if (is_read_req) {
-			/* For READ_REQ the wire-level length is what
-			 * we WANT back, which equals the size of the
-			 * local landing-buffer SGE (the SGE that the
-			 * post_send caller has already validated).
-			 */
-			reth_length = wr->num_sge ?
-				      wr->sg_list[0].length : 0;
-		} else {
-			reth_length = payload_len;
-		}
-		cnuas_reth_set(reth, rwr->remote_addr, rwr->rkey,
-				reth_length);
+		cnuas_reth_set(reth, reth_addr, reth_rkey, reth_length);
 	}
 
-	if (is_read_req) {
-		/* No payload on the wire for READ_REQ; jump straight
-		 * to ICRC.
-		 */
+	if (chunk_len == 0)
 		goto fill_icrc;
-	}
 
-	/* Payload — gather SGEs into one contiguous run.  Each SGE
-	 * carries a userspace VA that we MUST NOT dereference from
-	 * kernel context; resolve via the MR's umem like we do on
-	 * the RX side.
+	/* Copy [sge_offset, sge_offset+chunk_len) from the consumer's
+	 * concatenated SGE list into the payload area.  We walk the
+	 * SGEs once, skipping ones entirely before the slice and
+	 * partial-copying the ones that straddle.
 	 */
-	payload = skb_put(skb, payload_len);
-	for (i = 0; i < wr->num_sge; i++) {
-		const struct ib_sge *sge = &wr->sg_list[i];
-		struct cnuas_mr *mr;
-		struct scatterlist *sgl;
-		unsigned int sgl_nents;
-		size_t offset;
-		int copied;
+	payload = skb_put(skb, chunk_len);
+	{
+		u32 cursor = 0;       /* virtual offset into the concat */
+		u32 remaining = chunk_len;
 
-		mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
-		if (!mr || !mr->umem)
-			return -EINVAL;
-		if (sge->addr < mr->iova ||
-		    sge->addr + sge->length > mr->iova + mr->length)
-			return -EINVAL;
+		for (i = 0; i < wr->num_sge && remaining > 0; i++) {
+			const struct ib_sge *sge = &wr->sg_list[i];
+			struct cnuas_mr *mr;
+			struct scatterlist *sgl;
+			unsigned int sgl_nents;
+			u32 sge_end = cursor + sge->length;
+			u32 copy_from, copy_len;
+			size_t mr_off;
+			int copied;
 
-		offset = sge->addr - mr->iova;
-		sgl = mr->umem->sgt_append.sgt.sgl;
-		sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
-		copied = sg_pcopy_to_buffer(sgl, sgl_nents, payload,
-					    sge->length, offset);
-		if (copied != sge->length)
-			return -EIO;
-		payload += sge->length;
+			if (sge_end <= sge_offset) {
+				/* SGE entirely before the slice. */
+				cursor = sge_end;
+				continue;
+			}
+			if (cursor >= sge_offset + chunk_len)
+				break;
+
+			/* Determine the [start, end) slice within THIS sge. */
+			copy_from = (cursor < sge_offset) ?
+				    (sge_offset - cursor) : 0;
+			copy_len = sge->length - copy_from;
+			if (copy_len > remaining)
+				copy_len = remaining;
+
+			mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
+			if (!mr || !mr->umem) {
+				kfree_skb(skb);
+				return -EINVAL;
+			}
+			if (sge->addr < mr->iova ||
+			    sge->addr + sge->length >
+			    mr->iova + mr->length) {
+				kfree_skb(skb);
+				return -EINVAL;
+			}
+
+			mr_off = (sge->addr - mr->iova) + copy_from;
+			sgl = mr->umem->sgt_append.sgt.sgl;
+			sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
+			copied = sg_pcopy_to_buffer(sgl, sgl_nents, payload,
+						    copy_len, mr_off);
+			if (copied != copy_len) {
+				kfree_skb(skb);
+				return -EIO;
+			}
+			payload += copy_len;
+			remaining -= copy_len;
+			cursor = sge_end;
+		}
+		if (remaining != 0) {
+			/* SGE list shorter than requested slice;
+			 * caller should never hit this if it sized
+			 * the fragment loop off the SGE total.
+			 */
+			kfree_skb(skb);
+			return -EINVAL;
+		}
 	}
 
 fill_icrc:
-	/* ICRC -- stubbed as zeros for now; H4 / H5 can compute it
-	 * per IBA C9-78 if any consumer starts verifying it.
+	/* ICRC -- stubbed as zeros for now; Phase H5b (cnuasnic-icrc)
+	 * will compute it per IBA C9-78 if any consumer starts
+	 * verifying it.
 	 */
 	icrc = skb_put(skb, CNUAS_ICRC_LEN);
 	memset(icrc, 0, CNUAS_ICRC_LEN);
@@ -1178,6 +1211,7 @@ static int cnuas_register_read_inflight(struct cnuas_qp *qp,
 		return -EBUSY;	/* slot collision -- caller throttles */
 	}
 	slot->valid = true;
+	slot->kind = CNUAS_INFLIGHT_READ;
 	slot->psn = psn & 0xffffff;
 	slot->wr_id = wr->wr_id;
 	slot->umem = mr->umem;
@@ -1329,20 +1363,18 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 	spin_lock_irqsave(&qp->sq_lock, flags);
 
 	while (wr) {
-		struct sk_buff *skb;
 		u32 payload_len = 0;
-		u8 opcode;
+		u8 only_op;
 		int i;
 
 		if (!qp->is_roce) {
-			/* IB-LRH framing not implemented in Phase H1. */
 			ret = -EOPNOTSUPP;
 			*bad_wr = wr;
 			break;
 		}
 
-		opcode = cnuas_opcode_for_send_wr(wr, qp->qp_type);
-		if (opcode == 0xff) {
+		only_op = cnuas_opcode_for_send_wr(wr, qp->qp_type);
+		if (only_op == 0xff) {
 			ret = -EOPNOTSUPP;
 			*bad_wr = wr;
 			break;
@@ -1357,31 +1389,58 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 		 * but the check is here so Phase H3.3's real ACK loop
 		 * gets back-pressure for free.
 		 */
-		if (qp->unacked_count >= qp->max_send_window) {
-			ret = -ENOMEM;
-			*bad_wr = wr;
-			break;
-		}
-
-		{
+		if (only_op == CNUAS_OP_RC_RDMA_READ_REQ) {
+			struct sk_buff *skb;
 			u32 psn = qp->next_psn;
-			enum ib_wc_opcode wc_op;
-			bool signaled = qp->sq_sig_all ||
-					(wr->send_flags & IB_SEND_SIGNALED);
+			bool signaled = true;   /* READ always signaled */
+			const struct ib_rdma_wr *rwr = rdma_wr(wr);
+			u32 reth_length = wr->num_sge ?
+					  wr->sg_list[0].length : 0;
 
-			if (opcode == CNUAS_OP_RC_RDMA_READ_REQ)
-				wc_op = IB_WC_RDMA_READ;
-			else if (cnuas_op_is_write(opcode))
-				wc_op = IB_WC_RDMA_WRITE;
-			else
-				wc_op = IB_WC_SEND;
+			/* Throttle on the consumer's max_send_wr (one
+			 * inflight slot per WR, not per fragment).
+			 */
+			if (qp->in_flight_wrs >= qp->max_send_window) {
+				ret = -ENOMEM;
+				*bad_wr = wr;
+				break;
+			}
 
-			ret = cnuas_build_rocev2_skb(qp, adapter, wr, opcode,
-						      &skb);
+			ret = cnuas_build_rocev2_skb(
+				qp, adapter, wr, only_op, psn,
+				true /* include_reth */,
+				rwr->remote_addr, rwr->rkey, reth_length,
+				0, 0,
+				true /* ackreq */, &skb);
 			if (ret) {
 				*bad_wr = wr;
 				break;
 			}
+			ret = cnuas_register_read_inflight(qp, wr, psn);
+			if (ret) {
+				kfree_skb(skb);
+				*bad_wr = wr;
+				break;
+			}
+			ret = cnuas_qp_enqueue_unacked(qp, psn, wr->wr_id,
+							payload_len,
+							IB_WC_RDMA_READ,
+							signaled, skb);
+			if (ret) {
+				kfree_skb(skb);
+				*bad_wr = wr;
+				break;
+			}
+			ret = dev_queue_xmit(skb);
+			if (ret < 0) {
+				*bad_wr = wr;
+				break;
+			}
+			ret = 0;
+			qp->next_psn = (qp->next_psn + 1) & 0xffffff;
+			wr = wr->next;
+			continue;
+		}
 
 			/* READ_REQ: register the landing-buffer mapping
 			 * BEFORE enqueueing so the response can never
@@ -1389,57 +1448,126 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 			 * here releases the skb and the (already
 			 * built) frame without ever touching the wire.
 			 */
-			if (opcode == CNUAS_OP_RC_RDMA_READ_REQ) {
-				ret = cnuas_register_read_inflight(qp, wr,
-								    psn);
-				if (ret) {
-					kfree_skb(skb);
-					*bad_wr = wr;
-					break;
-				}
-				/* perftest's ib_read_lat/bw rely on a
-				 * completion for EVERY READ even when
-				 * the WR carries no IB_SEND_SIGNALED;
-				 * IBA mandates this because the local
-				 * landing buffer can't be reused until
-				 * the response data is in it.
-				 */
-				signaled = true;
+			src_ip = cnuas_select_src_ip(netdev);
+			if (!src_ip) {
+				ret = -EADDRNOTAVAIL;
+				*bad_wr = wr;
+				break;
 			}
 
 			ret = cnuas_qp_enqueue_unacked(qp, psn, wr->wr_id,
-							payload_len, wc_op,
-							signaled, skb);
+							sizeof(u64), wc_op,
+							true /* signaled */,
+							skb);
 			if (ret) {
 				kfree_skb(skb);
 				*bad_wr = wr;
 				break;
 			}
-
 			ret = dev_queue_xmit(skb);
 			if (ret < 0) {
-				/* dev_queue_xmit consumed the skb on
-				 * failure; the tracking node still owns
-				 * its skb_clone and the retransmit timer
-				 * will re-emit.  Surface the error to
-				 * the consumer rather than burying it.
-				 */
 				*bad_wr = wr;
 				break;
 			}
 			ret = 0;
-
-			/*
-			 * Completion is deferred until the responder's
-			 * ACK is absorbed by cnuas_rocev2_rx ->
-			 * cnuas_qp_absorb_ack().  If we never hear back
-			 * the retransmit timer will eventually fire and
-			 * either re-send (within the retry budget) or
-			 * complete with IB_WC_RETRY_EXC_ERR.
-			 */
-
 			qp->next_psn = (qp->next_psn + 1) & 0xffffff;
+			wr = wr->next;
+			continue;
 		}
+
+		/* SEND / WRITE family: fragment by path_mtu. */
+		{
+			enum ib_wc_opcode wc_op = cnuas_op_is_write(only_op) ?
+						  IB_WC_RDMA_WRITE :
+						  IB_WC_SEND;
+			bool consumer_signaled = qp->sq_sig_all ||
+						 (wr->send_flags &
+						  IB_SEND_SIGNALED);
+			u32 mtu = qp->path_mtu_bytes;
+			u32 nfrags;
+			u32 sge_offset = 0;
+			u32 frag;
+			u64 reth_addr = 0;
+			u32 reth_rkey = 0;
+			bool needs_reth = cnuas_op_is_write(only_op);
+
+			if (needs_reth) {
+				const struct ib_rdma_wr *rwr = rdma_wr(wr);
+
+				reth_addr = rwr->remote_addr;
+				reth_rkey = rwr->rkey;
+			}
+
+			nfrags = payload_len ?
+				 ((payload_len + mtu - 1) / mtu) : 1;
+
+			/* Throttle on the consumer's max_send_wr (one
+			 * inflight slot per WR, not per fragment).
+			 * The unacked-fragment count grows nfrags per
+			 * WR but is bounded by max_send_wr * nfrags,
+			 * which is fine as long as we don't reject
+			 * legitimate posts.
+			 */
+			if (qp->in_flight_wrs >= qp->max_send_window) {
+				ret = -ENOMEM;
+				*bad_wr = wr;
+				break;
+			}
+
+			for (frag = 0; frag < nfrags; frag++) {
+				struct sk_buff *skb;
+				u32 psn = qp->next_psn;
+				u32 chunk = (frag + 1 == nfrags) ?
+					    (payload_len - sge_offset) :
+					    mtu;
+				bool is_last = (frag + 1 == nfrags);
+				bool include_reth = needs_reth && (frag == 0);
+				u8 op = cnuas_frag_opcode(only_op, nfrags,
+							   frag);
+				u32 reth_length = needs_reth ? payload_len : 0;
+				bool frag_signaled =
+					is_last ? consumer_signaled : false;
+				u64 frag_wr_id = is_last ? wr->wr_id : 0;
+				u32 frag_bytes = is_last ? payload_len : 0;
+
+				ret = cnuas_build_rocev2_skb(
+					qp, adapter, wr, op, psn,
+					include_reth,
+					reth_addr, reth_rkey, reth_length,
+					sge_offset, chunk,
+					/* ackreq only on LAST/ONLY: the
+					 * responder still NAK-rewinds
+					 * gaps, so non-LAST fragments
+					 * don't need an explicit ACK.
+					 */
+					is_last, &skb);
+				if (ret) {
+					*bad_wr = wr;
+					goto fragloop_out;
+				}
+
+				ret = cnuas_qp_enqueue_unacked(
+					qp, psn, frag_wr_id, frag_bytes,
+					wc_op, frag_signaled, skb);
+				if (ret) {
+					kfree_skb(skb);
+					*bad_wr = wr;
+					goto fragloop_out;
+				}
+
+				ret = dev_queue_xmit(skb);
+				if (ret < 0) {
+					*bad_wr = wr;
+					goto fragloop_out;
+				}
+				ret = 0;
+				qp->next_psn = (qp->next_psn + 1) & 0xffffff;
+				sge_offset += chunk;
+			}
+		}
+fragloop_out:
+		if (ret)
+			break;
 		wr = wr->next;
 	}
 
