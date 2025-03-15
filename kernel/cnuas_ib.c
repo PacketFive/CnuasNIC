@@ -53,6 +53,12 @@ static void cnuas_rx_handle_read_resp(struct cnuas_qp *qp,
 				       u8 opcode,
 				       u32 resp_psn,
 				       const u8 *payload, size_t payload_len);
+static void cnuas_rx_handle_atomic_req(struct cnuas_qp *qp,
+					const struct cnuas_bth *bth,
+					const u8 *payload, size_t payload_len);
+static void cnuas_rx_handle_atomic_ack(struct cnuas_qp *qp,
+					u32 ack_psn,
+					const u8 *payload, size_t payload_len);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("PacketFive / Project Cnuas");
@@ -81,9 +87,17 @@ static int cnuas_query_device(struct ib_device *ibdev,
 	attr->max_cqe = CNUAS_MAX_CQE;
 	attr->max_mr = CNUAS_MAX_MR;
 	attr->max_pd = CNUAS_MAX_PD;
-	attr->max_qp_rd_atom = 1;
-	attr->max_qp_init_rd_atom = 1;
-	attr->atomic_cap = IB_ATOMIC_NONE;
+	attr->max_qp_rd_atom = 16;
+	attr->max_qp_init_rd_atom = 16;
+	/* IB_ATOMIC_HCA: ordered with other accesses on the same HCA,
+	 * which we satisfy because the responder runs the cmpxchg
+	 * inside its NAPI softirq under the QP's serialised RX
+	 * dispatch (single in-flight atomic per QP per IBA C9-104).
+	 * IB_ATOMIC_GLOB would additionally require ordering against
+	 * non-RDMA CPU accesses across hosts -- not relevant in our
+	 * single-host emulator.
+	 */
+	attr->atomic_cap = IB_ATOMIC_HCA;
 	attr->max_pkeys = 1;
 
 	return 0;
@@ -102,7 +116,15 @@ static int cnuas_query_port(struct ib_device *ibdev, u32 port_num,
 	attr->lid = dev->lid;
 	attr->sm_lid = 1;
 	attr->lmc = 0;
-	attr->max_msg_sz = CNUAS_MAX_FRAME;
+	/* IBA C9-? : max_msg_sz is the RC message budget, not the
+	 * wire frame budget.  RC fragments long messages into
+	 * FIRST + N*MIDDLE + LAST sequences (see cnuas_post_send),
+	 * so we can advertise the full IBA-spec maximum of 2^31 - 1
+	 * bytes.  Perftest gates its --size argument against this
+	 * value, so capping it at CNUAS_MAX_FRAME (9216) used to
+	 * make ib_write_bw -s 16384 fail at QP create.
+	 */
+	attr->max_msg_sz = 0x7fffffff;
 	attr->pkey_tbl_len = 1;
 	attr->gid_tbl_len = CNUAS_GID_TBL_LEN;
 	attr->port_cap_flags = IB_PORT_CM_SUP | IB_PORT_REINIT_SUP;
@@ -180,6 +202,28 @@ static void cnuas_cq_add_entry(struct cnuas_cq *cq, u32 qp_num,
 	unsigned long flags;
 
 	spin_lock_irqsave(&cq->lock, flags);
+
+	/*
+	 * Drop on overflow rather than wrap and corrupt the unread
+	 * region.  Real HCAs surface this as a CQ-overrun async
+	 * event; we just emit a rate-limited warning and increment
+	 * a counter so perftest doesn't see stale CQEs and run
+	 * away (which manifests as in_flight_wrs growing past the
+	 * consumer's tx_depth -- post_send then hits ENOMEM at
+	 * unexpected scnt values).
+	 *
+	 * Consumers that don't poll fast enough are responsible for
+	 * sizing the CQ correctly (cqe arg to ibv_create_cq) or for
+	 * using a completion channel.
+	 */
+	if (cq->tail - cq->head >= cq->num_entries) {
+		cq->overruns++;
+		spin_unlock_irqrestore(&cq->lock, flags);
+		pr_warn_ratelimited("cnuas_ib: CQ overrun (head=%u tail=%u num=%u) dropping CQE for qp %u wr_id 0x%llx\n",
+				    cq->head, cq->tail, cq->num_entries,
+				    qp_num, (unsigned long long)wr_id);
+		return;
+	}
 
 	entry = &cq->entries[cq->tail % cq->num_entries];
 	entry->qp_num = qp_num;
@@ -336,6 +380,7 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 			      min_t(u32, attr->cap.max_send_wr * 2u,
 				    CNUAS_MAX_QP_WR) :
 			      CNUAS_DEFAULT_SEND_WINDOW;
+	qp->in_flight_wrs = 0;
 	qp->sq_sig_all = (attr->sq_sig_type == IB_SIGNAL_ALL_WR);
 	qp->last_acked_psn = 0;
 	timer_setup(&qp->retry_timer, cnuas_qp_retransmit_timer_fn, 0);
@@ -344,6 +389,16 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 	qp->retry_cnt_remaining = CNUAS_DEFAULT_RETRY_CNT;
 	qp->rnr_retry_cnt_remaining = CNUAS_DEFAULT_RNR_RETRY;
 	qp->min_rnr_timer = 0;
+
+	/* Default path MTU: the largest IB-spec value.  Real value
+	 * comes from attr->path_mtu at modify_qp(RTR); this default
+	 * keeps an early (illegal but defensive) post_send from
+	 * fragmenting unnecessarily.
+	 */
+	qp->path_mtu_bytes = 4096;
+
+	/* Multi-packet RX assembly state starts inert. */
+	memset(&qp->rx_msg, 0, sizeof(qp->rx_msg));
 
 	/* Requester-side RDMA READ tracking.  Pre-allocate the slot
 	 * array so post_send / response RX never have to GFP_KERNEL
@@ -433,6 +488,17 @@ static int cnuas_modify_qp(struct ib_qp *ibqp,
 				 * PSN ordering with NAK.
 				 */
 				qp->expected_psn = attr->rq_psn & 0xffffff;
+			}
+			if (attr_mask & IB_QP_PATH_MTU) {
+				/* IBA-encoded enum -> bytes.  Clamp to
+				 * sane bounds so a wonky consumer can't
+				 * point us at zero or beyond our wire
+				 * frame budget.
+				 */
+				int b = ib_mtu_enum_to_int(attr->path_mtu);
+
+				if (b >= 256 && b <= 4096)
+					qp->path_mtu_bytes = (u32)b;
 			}
 			if (attr_mask & IB_QP_MIN_RNR_TIMER)
 				qp->min_rnr_timer = attr->min_rnr_timer;
@@ -630,6 +696,14 @@ static void cnuas_qp_absorb_ack(struct cnuas_qp *qp, u32 ack_psn,
 			break;
 		list_move_tail(&u->list, &to_complete);
 		qp->unacked_count--;
+		/* in_flight_wrs counts CONSUMER WRs (one per
+		 * signaled entry, since multi-packet WRs only mark
+		 * their LAST fragment signaled).  Decrement under
+		 * the same lock that protects unacked_list to
+		 * avoid a race with the post_send check.
+		 */
+		if (u->signaled && qp->in_flight_wrs > 0)
+			qp->in_flight_wrs--;
 		qp->last_acked_psn = u->psn;
 	}
 	if (!nak && !list_empty(&to_complete)) {
@@ -660,11 +734,18 @@ static void cnuas_qp_absorb_ack(struct cnuas_qp *qp, u32 ack_psn,
 		 * for every 1 signaled WR; if we emit CQEs for all
 		 * 100 we overflow the consumer's CQ ring (sized for
 		 * cq-mod batches, not raw WR count).
+		 *
+		 * The signaled flag is also our marker for "this
+		 * fragment is the LAST of a multi-packet WR": only
+		 * the LAST fragment carries signaled=true (set in
+		 * post_send), so we decrement in_flight_wrs exactly
+		 * once per consumer WR even when nfrags > 1.
 		 */
-		if (u->signaled || status != IB_WC_SUCCESS)
+		if (u->signaled || status != IB_WC_SUCCESS) {
 			cnuas_cq_add_entry(qp->send_cq, qp->qp_num,
 					    u->wr_id, u->byte_len,
 					    status, u->wc_opcode);
+		}
 		list_del(&u->list);
 		if (u->tx_skb_template)
 			kfree_skb(u->tx_skb_template);
@@ -767,14 +848,16 @@ static void cnuas_qp_retransmit_timer_fn(struct timer_list *t)
 		spin_lock_irqsave(&qp->unacked_lock, flags);
 		list_splice_init(&qp->unacked_list, &to_complete);
 		qp->unacked_count = 0;
+		qp->in_flight_wrs = 0;
 		qp->state = CNUAS_QP_STATE_ERROR;
 		spin_unlock_irqrestore(&qp->unacked_lock, flags);
 
 		list_for_each_entry_safe(u, tmp, &to_complete, list) {
-			cnuas_cq_add_entry(qp->send_cq, qp->qp_num,
-					    u->wr_id, u->byte_len,
-					    IB_WC_RETRY_EXC_ERR,
-					    u->wc_opcode);
+			if (u->signaled)
+				cnuas_cq_add_entry(qp->send_cq, qp->qp_num,
+						    u->wr_id, u->byte_len,
+						    IB_WC_RETRY_EXC_ERR,
+						    u->wc_opcode);
 			list_del(&u->list);
 			if (u->tx_skb_template)
 				kfree_skb(u->tx_skb_template);
@@ -797,12 +880,15 @@ static void cnuas_qp_flush_unacked(struct cnuas_qp *qp,
 	spin_lock_irqsave(&qp->unacked_lock, flags);
 	list_splice_init(&qp->unacked_list, &to_complete);
 	qp->unacked_count = 0;
+	qp->in_flight_wrs = 0;
 	timer_delete(&qp->retry_timer);
 	spin_unlock_irqrestore(&qp->unacked_lock, flags);
 
 	list_for_each_entry_safe(u, tmp, &to_complete, list) {
-		cnuas_cq_add_entry(qp->send_cq, qp->qp_num, u->wr_id,
-				    u->byte_len, status, u->wc_opcode);
+		if (u->signaled)
+			cnuas_cq_add_entry(qp->send_cq, qp->qp_num,
+					    u->wr_id, u->byte_len,
+					    status, u->wc_opcode);
 		list_del(&u->list);
 		if (u->tx_skb_template)
 			kfree_skb(u->tx_skb_template);
@@ -1707,7 +1793,8 @@ static void cnuas_rx_handle_ack(struct cnuas_qp *qp,
 }
 
 /*
- * Handle a received data frame (SEND or RDMA WRITE).
+ * Handle a received data frame (SEND or RDMA WRITE), single- or
+ * multi-packet.
  *
  * PSN-ordering rules per IBA 9.7.5:
  *   - psn == expected_psn  -- deliver, advance expected_psn,
@@ -1721,10 +1808,16 @@ static void cnuas_rx_handle_ack(struct cnuas_qp *qp,
  *                              must rewind and retry from
  *                              expected_psn.
  *
- * RNR (Receiver Not Ready) is signalled when a SEND arrives with
- * no posted recv WQE: send a NAK with the RNR syndrome containing
- * our min_rnr_timer, peer waits then retries.  RDMA WRITE doesn't
- * RNR because it targets a pinned MR, not a posted buffer.
+ * Multi-packet (FIRST + N*MIDDLE + LAST) assembly state lives on
+ * qp->rx_msg.  IBA RC guarantees in-order delivery so at most one
+ * message is being assembled at any moment.  On any hard error
+ * (NAK_RKEY, NAK_OUT_OF_SEQ) we eagerly clear rx_msg.active so the
+ * peer's retry can re-establish from FIRST.
+ *
+ * RNR (Receiver Not Ready) is signalled when a SEND_FIRST/SEND_ONLY
+ * arrives with no posted recv WQE: send a NAK with the RNR
+ * syndrome containing our min_rnr_timer, peer waits then retries.
+ * RDMA WRITE doesn't RNR because it targets a pinned MR.
  */
 static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 				 const struct cnuas_bth *bth,
@@ -1737,11 +1830,30 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 	u64 wr_id;
 	u32 idx;
 	int ret;
+	u8 op = bth->opcode;
 	bool ack_req = !!(be32_to_cpu(bth->apsn) & 0x80000000u);
-	bool is_write = cnuas_op_is_write(bth->opcode);
-	bool is_write_imm =
-		(bth->opcode == CNUAS_OP_RC_RDMA_WRITE_ONLY_IMM) ||
-		(bth->opcode == CNUAS_OP_RC_RDMA_WRITE_LAST_IMM);
+	bool is_write = cnuas_op_is_write(op);
+	bool is_first =
+		(op == CNUAS_OP_RC_SEND_FIRST) ||
+		(op == CNUAS_OP_RC_RDMA_WRITE_FIRST);
+	bool is_middle =
+		(op == CNUAS_OP_RC_SEND_MIDDLE) ||
+		(op == CNUAS_OP_RC_RDMA_WRITE_MIDDLE);
+	bool is_last =
+		(op == CNUAS_OP_RC_SEND_LAST) ||
+		(op == CNUAS_OP_RC_SEND_LAST_IMM) ||
+		(op == CNUAS_OP_RC_RDMA_WRITE_LAST) ||
+		(op == CNUAS_OP_RC_RDMA_WRITE_LAST_IMM);
+	bool is_only =
+		(op == CNUAS_OP_RC_SEND_ONLY) ||
+		(op == CNUAS_OP_RC_SEND_ONLY_IMM) ||
+		(op == CNUAS_OP_RC_RDMA_WRITE_ONLY) ||
+		(op == CNUAS_OP_RC_RDMA_WRITE_ONLY_IMM);
+	bool wants_imm =
+		(op == CNUAS_OP_RC_SEND_LAST_IMM) ||
+		(op == CNUAS_OP_RC_SEND_ONLY_IMM) ||
+		(op == CNUAS_OP_RC_RDMA_WRITE_LAST_IMM) ||
+		(op == CNUAS_OP_RC_RDMA_WRITE_ONLY_IMM);
 	u32 expected;
 	s32 delta;
 
@@ -1760,69 +1872,135 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 		/* Out-of-order.  Tell the peer to rewind. */
 		cnuas_send_ack(qp, (expected - 1) & 0xffffff,
 				CNUAS_AETH_NAK_OUT_OF_SEQ);
+		/* If we were mid-message, drop it; the retransmit
+		 * from FIRST will rebuild rx_msg cleanly.
+		 */
+		qp->rx_msg.active = false;
 		return 0;
 	}
 
+	/* ---- WRITE family ------------------------------------- */
 	if (is_write) {
-		/* RDMA WRITE: the BTH is immediately followed by
-		 * a RETH that names the destination (va, rkey,
-		 * dma_length).  No recv WQE is consumed unless
-		 * IMM is present (handled below).
-		 *
-		 * Multi-packet WRITE (FIRST + N*MIDDLE + LAST)
-		 * carries RETH only on the FIRST frame; we'd need
-		 * to stash (va, rkey) on the QP for the rest.
-		 * Phase H3 ships the single-packet (WRITE_ONLY /
-		 * WRITE_ONLY_IMM) path; multi-packet is a future
-		 * extension.
-		 */
 		struct cnuas_dev *dev = qp->dev;
-		const struct cnuas_reth *reth;
-		struct cnuas_mr *mr;
-		u64 va;
-		u32 rkey, dma_length;
-		size_t data_off;
+		const u8 *data;
+		u32 data_len;
+		u64 mr_off;
 
-		if (payload_len < CNUAS_RETH_LEN) {
-			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
-			return 0;
-		}
-		reth = (const struct cnuas_reth *)payload;
-		va = cnuas_reth_get_va(reth);
-		rkey = cnuas_reth_get_rkey(reth);
-		dma_length = cnuas_reth_get_dma_length(reth);
-		data_off = CNUAS_RETH_LEN;
+		if (is_first || is_only) {
+			const struct cnuas_reth *reth;
+			struct cnuas_mr *mr;
+			u64 va;
+			u32 rkey, dma_length;
 
-		mr = xa_load(&dev->mr_xa, rkey);
-		if (!mr || mr->rkey != rkey || !mr->umem) {
-			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
-			return 0;
-		}
-		if (va < mr->iova ||
-		    va + dma_length > mr->iova + mr->length) {
-			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
-			return 0;
-		}
-		if (payload_len < data_off + dma_length) {
-			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
-			return 0;
+			if (payload_len < CNUAS_RETH_LEN) {
+				cnuas_send_ack(qp, psn,
+						CNUAS_AETH_NAK_RKEY);
+				qp->rx_msg.active = false;
+				return 0;
+			}
+			reth = (const struct cnuas_reth *)payload;
+			va = cnuas_reth_get_va(reth);
+			rkey = cnuas_reth_get_rkey(reth);
+			dma_length = cnuas_reth_get_dma_length(reth);
+
+			mr = xa_load(&dev->mr_xa, rkey);
+			if (!mr || mr->rkey != rkey || !mr->umem) {
+				cnuas_send_ack(qp, psn,
+						CNUAS_AETH_NAK_RKEY);
+				qp->rx_msg.active = false;
+				return 0;
+			}
+			if (va < mr->iova ||
+			    va + dma_length > mr->iova + mr->length) {
+				cnuas_send_ack(qp, psn,
+						CNUAS_AETH_NAK_RKEY);
+				qp->rx_msg.active = false;
+				return 0;
+			}
+
+			data = payload + CNUAS_RETH_LEN;
+			data_len = payload_len - CNUAS_RETH_LEN;
+
+			if (is_only) {
+				if (data_len < dma_length) {
+					cnuas_send_ack(qp, psn,
+						CNUAS_AETH_NAK_RKEY);
+					return 0;
+				}
+				data_len = dma_length;
+			}
+
+			sgl = mr->umem->sgt_append.sgt.sgl;
+			sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
+			mr_off = va - mr->iova;
+			ret = sg_pcopy_from_buffer(sgl, sgl_nents,
+						   (void *)data, data_len,
+						   mr_off);
+			if (ret != data_len) {
+				cnuas_send_ack(qp, psn,
+						CNUAS_AETH_NAK_RKEY);
+				qp->rx_msg.active = false;
+				return 0;
+			}
+
+			if (is_first) {
+				qp->rx_msg.active = true;
+				qp->rx_msg.is_send = false;
+				qp->rx_msg.wants_imm = false;
+				qp->rx_msg.umem = mr->umem;
+				qp->rx_msg.rkey = rkey;
+				qp->rx_msg.base_mr_offset = mr_off;
+				qp->rx_msg.expected_total = dma_length;
+				qp->rx_msg.received = data_len;
+			}
+		} else if (is_middle || is_last) {
+			if (!qp->rx_msg.active || qp->rx_msg.is_send) {
+				/* Stray MIDDLE/LAST without a FIRST is
+				 * a peer-side protocol error.
+				 */
+				cnuas_send_ack(qp, psn,
+						CNUAS_AETH_NAK_OUT_OF_SEQ);
+				qp->rx_msg.active = false;
+				return 0;
+			}
+			data = payload;
+			data_len = payload_len;
+			if (qp->rx_msg.received + data_len >
+			    qp->rx_msg.expected_total) {
+				cnuas_send_ack(qp, psn,
+						CNUAS_AETH_NAK_RKEY);
+				qp->rx_msg.active = false;
+				return 0;
+			}
+			sgl = qp->rx_msg.umem->sgt_append.sgt.sgl;
+			sgl_nents =
+				qp->rx_msg.umem->sgt_append.sgt.orig_nents;
+			ret = sg_pcopy_from_buffer(
+				sgl, sgl_nents, (void *)data, data_len,
+				qp->rx_msg.base_mr_offset +
+				qp->rx_msg.received);
+			if (ret != data_len) {
+				cnuas_send_ack(qp, psn,
+						CNUAS_AETH_NAK_RKEY);
+				qp->rx_msg.active = false;
+				return 0;
+			}
+			qp->rx_msg.received += data_len;
 		}
 
-		sgl = mr->umem->sgt_append.sgt.sgl;
-		sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
-		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
-					   (void *)(payload + data_off),
-					   dma_length, va - mr->iova);
-		if (ret != dma_length) {
-			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
-			return 0;
-		}
 		qp->expected_psn = (psn + 1) & 0xffffff;
 
-		/* WRITE_WITH_IMM consumes one recv WQE for the
-		 * immediate-data completion; plain WRITE does not.
+		/* WRITE_LAST_IMM / WRITE_ONLY_IMM consumes a recv WQE
+		 * to deliver the IMM data; plain WRITE does not.
 		 */
-		if (is_write_imm) {
+		if ((is_last || is_only) && wants_imm) {
+			u32 total = is_only ? qp->rx_msg.expected_total :
+					      qp->rx_msg.received;
+
+			/* Match what the consumer expects: IMM size
+			 * (the dma_length) goes in the CQE byte_len. */
+			if (is_last)
+				total = qp->rx_msg.received;
 			spin_lock(&qp->rq_lock);
 			if (qp->recv_head != qp->recv_tail) {
 				idx = qp->recv_head &
@@ -1832,13 +2010,160 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 				slot->used = 0;
 				qp->recv_head++;
 				spin_unlock(&qp->rq_lock);
-				cnuas_cq_add_entry(qp->recv_cq, qp->qp_num,
-						    wr_id, dma_length,
-						    IB_WC_SUCCESS,
-						    IB_WC_RECV_RDMA_WITH_IMM);
+				cnuas_cq_add_entry(
+					qp->recv_cq, qp->qp_num,
+					wr_id, total, IB_WC_SUCCESS,
+					IB_WC_RECV_RDMA_WITH_IMM);
 			} else {
 				spin_unlock(&qp->rq_lock);
 			}
+		}
+
+		if (is_last || is_only)
+			qp->rx_msg.active = false;
+
+		if (ack_req)
+			cnuas_send_ack(qp, psn, CNUAS_AETH_ACK_OK);
+		return 0;
+	}
+
+	/* ---- SEND family -------------------------------------- */
+	if (is_only) {
+		/* Fast path: single-packet SEND, fully self-contained. */
+		spin_lock(&qp->rq_lock);
+		if (qp->recv_head == qp->recv_tail) {
+			spin_unlock(&qp->rq_lock);
+			cnuas_send_ack(qp, psn,
+					CNUAS_AETH_CODE_RNR |
+					(qp->min_rnr_timer & 0x1f));
+			return 0;
+		}
+		idx = qp->recv_head & (qp->recv_ring_size - 1);
+		slot = &qp->recv_ring[idx];
+
+		if (payload_len > slot->length) {
+			spin_unlock(&qp->rq_lock);
+			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+			return 0;
+		}
+
+		sgl = slot->umem->sgt_append.sgt.sgl;
+		sgl_nents = slot->umem->sgt_append.sgt.orig_nents;
+		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
+					   (void *)payload, payload_len,
+					   slot->mr_offset);
+		if (ret != payload_len) {
+			spin_unlock(&qp->rq_lock);
+			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+			return 0;
+		}
+		wr_id = slot->wr_id;
+		slot->used = 0;
+		qp->recv_head++;
+		qp->expected_psn = (psn + 1) & 0xffffff;
+		spin_unlock(&qp->rq_lock);
+
+		cnuas_cq_add_entry(qp->recv_cq, qp->qp_num, wr_id,
+				    payload_len, IB_WC_SUCCESS,
+				    wants_imm ? IB_WC_RECV_RDMA_WITH_IMM
+					      : IB_WC_RECV);
+
+		if (ack_req)
+			cnuas_send_ack(qp, psn, CNUAS_AETH_ACK_OK);
+		return 0;
+	}
+
+	/* SEND_FIRST: reserve a recv WQE, latch its umem/mr_off
+	 * into rx_msg so MIDDLE/LAST can keep writing.
+	 */
+	if (is_first) {
+		spin_lock(&qp->rq_lock);
+		if (qp->recv_head == qp->recv_tail) {
+			spin_unlock(&qp->rq_lock);
+			cnuas_send_ack(qp, psn,
+					CNUAS_AETH_CODE_RNR |
+					(qp->min_rnr_timer & 0x1f));
+			return 0;
+		}
+		idx = qp->recv_head & (qp->recv_ring_size - 1);
+		slot = &qp->recv_ring[idx];
+
+		if (payload_len > slot->length) {
+			spin_unlock(&qp->rq_lock);
+			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+			return 0;
+		}
+		sgl = slot->umem->sgt_append.sgt.sgl;
+		sgl_nents = slot->umem->sgt_append.sgt.orig_nents;
+		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
+					   (void *)payload, payload_len,
+					   slot->mr_offset);
+		if (ret != payload_len) {
+			spin_unlock(&qp->rq_lock);
+			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+			return 0;
+		}
+
+		/* Consume the WQE now; subsequent fragments use the
+		 * cached umem/mr_offset/wr_id from rx_msg.  This
+		 * matches IBA: the WQE is committed at FIRST.  A
+		 * retransmitted FIRST is caught by the duplicate-PSN
+		 * branch above and never reaches here.
+		 */
+		qp->rx_msg.active = true;
+		qp->rx_msg.is_send = true;
+		qp->rx_msg.wants_imm = false;  /* set if LAST_IMM */
+		qp->rx_msg.wr_id = slot->wr_id;
+		qp->rx_msg.umem = slot->umem;
+		qp->rx_msg.base_mr_offset = slot->mr_offset;
+		qp->rx_msg.expected_total = slot->length;
+		qp->rx_msg.received = payload_len;
+		slot->used = 0;
+		qp->recv_head++;
+		qp->expected_psn = (psn + 1) & 0xffffff;
+		spin_unlock(&qp->rq_lock);
+
+		if (ack_req)
+			cnuas_send_ack(qp, psn, CNUAS_AETH_ACK_OK);
+		return 0;
+	}
+
+	if (is_middle || is_last) {
+		if (!qp->rx_msg.active || !qp->rx_msg.is_send) {
+			cnuas_send_ack(qp, psn,
+					CNUAS_AETH_NAK_OUT_OF_SEQ);
+			qp->rx_msg.active = false;
+			return 0;
+		}
+		if (qp->rx_msg.received + payload_len >
+		    qp->rx_msg.expected_total) {
+			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+			qp->rx_msg.active = false;
+			return 0;
+		}
+		sgl = qp->rx_msg.umem->sgt_append.sgt.sgl;
+		sgl_nents = qp->rx_msg.umem->sgt_append.sgt.orig_nents;
+		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
+					   (void *)payload, payload_len,
+					   qp->rx_msg.base_mr_offset +
+					   qp->rx_msg.received);
+		if (ret != payload_len) {
+			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
+			qp->rx_msg.active = false;
+			return 0;
+		}
+		qp->rx_msg.received += payload_len;
+		qp->expected_psn = (psn + 1) & 0xffffff;
+
+		if (is_last) {
+			cnuas_cq_add_entry(qp->recv_cq, qp->qp_num,
+					    qp->rx_msg.wr_id,
+					    qp->rx_msg.received,
+					    IB_WC_SUCCESS,
+					    wants_imm ?
+					      IB_WC_RECV_RDMA_WITH_IMM
+					      : IB_WC_RECV);
+			qp->rx_msg.active = false;
 		}
 
 		if (ack_req)
@@ -1846,56 +2171,8 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 		return 0;
 	}
 
-	/* In-order SEND data frame; deliver into a recv WQE. */
-	spin_lock(&qp->rq_lock);
-	if (qp->recv_head == qp->recv_tail) {
-		spin_unlock(&qp->rq_lock);
-		/* No posted buffer: RNR-NAK so peer waits + retries
-		 * rather than treating this as a hard transport error.
-		 */
-		cnuas_send_ack(qp, psn,
-				CNUAS_AETH_CODE_RNR |
-				(qp->min_rnr_timer & 0x1f));
-		return 0;
-	}
-	idx = qp->recv_head & (qp->recv_ring_size - 1);
-	slot = &qp->recv_ring[idx];
-
-	if (payload_len > slot->length) {
-		spin_unlock(&qp->rq_lock);
-		cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
-		return 0;
-	}
-
-	sgl = slot->umem->sgt_append.sgt.sgl;
-	sgl_nents = slot->umem->sgt_append.sgt.orig_nents;
-	ret = sg_pcopy_from_buffer(sgl, sgl_nents,
-				   (void *)payload, payload_len,
-				   slot->mr_offset);
-	if (ret != payload_len) {
-		spin_unlock(&qp->rq_lock);
-		cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
-		return 0;
-	}
-
-	wr_id = slot->wr_id;
-	slot->used = 0;
-	qp->recv_head++;
-	qp->expected_psn = (psn + 1) & 0xffffff;
-	spin_unlock(&qp->rq_lock);
-
-	cnuas_cq_add_entry(qp->recv_cq, qp->qp_num, wr_id,
-			    payload_len, IB_WC_SUCCESS, IB_WC_RECV);
-
-	/* Send an ACK whenever the peer asked for one (BTH.ackreq).
-	 * Phase H1's cnuas_post_send sets ackreq on every RC frame,
-	 * so this fires for every data packet -- matches IBA C9-149
-	 * "ACK each RC packet" mode.  Coalescing is a future
-	 * optimisation (one ACK per N frames).
-	 */
-	if (ack_req)
-		cnuas_send_ack(qp, psn, CNUAS_AETH_ACK_OK);
-
+	/* Unknown SEND/WRITE family opcode. */
+	cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_OUT_OF_SEQ);
 	return 0;
 }
 
@@ -1922,10 +2199,15 @@ static void cnuas_rx_handle_read_req(struct cnuas_qp *qp,
 	u32 dma_length;
 	u32 req_psn;
 	u32 sent;
-	const u32 max_chunk = CNUAS_MAX_FRAME - ETH_HLEN -
-			      sizeof(struct iphdr) -
-			      sizeof(struct udphdr) -
-			      CNUAS_BTH_LEN - CNUAS_ICRC_LEN;
+	/* Per-fragment payload budget: cap at the requester's path
+	 * MTU so READ_RESP frames fit inside what the requester told
+	 * us it can handle, and never exceed the wire envelope.
+	 */
+	const u32 hdr_overhead = ETH_HLEN + sizeof(struct iphdr) +
+				 sizeof(struct udphdr) +
+				 CNUAS_BTH_LEN + CNUAS_ICRC_LEN;
+	const u32 max_wire_chunk = CNUAS_MAX_FRAME - hdr_overhead;
+	const u32 max_chunk = min_t(u32, qp->path_mtu_bytes, max_wire_chunk);
 
 	if (payload_len < CNUAS_RETH_LEN)
 		return;
@@ -2186,6 +2468,10 @@ static int cnuas_rocev2_rx(struct notifier_block *nb,
 	} else if (cnuas_op_is_read_resp(opcode)) {
 		cnuas_rx_handle_read_resp(qp, opcode, psn, payload,
 					   payload_len);
+	} else if (cnuas_op_is_atomic_req(opcode)) {
+		cnuas_rx_handle_atomic_req(qp, bth, payload, payload_len);
+	} else if (opcode == CNUAS_OP_RC_ATOMIC_ACK) {
+		cnuas_rx_handle_atomic_ack(qp, psn, payload, payload_len);
 	} else if (cnuas_op_is_send(opcode) || cnuas_op_is_write(opcode)) {
 		cnuas_rx_handle_data(qp, bth, payload, payload_len, psn);
 	} else {
