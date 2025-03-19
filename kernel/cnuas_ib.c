@@ -42,10 +42,15 @@ static int cnuas_send_ack(struct cnuas_qp *qp, u32 ack_psn, u8 syndrome);
 static int cnuas_register_read_inflight(struct cnuas_qp *qp,
 					 const struct ib_send_wr *wr,
 					 u32 psn);
+static int cnuas_register_atomic_inflight(struct cnuas_qp *qp,
+					   const struct ib_send_wr *wr,
+					   u32 psn, u8 kind);
 static int cnuas_send_read_resp(struct cnuas_qp *qp,
 				 u8 opcode, u32 resp_psn,
 				 struct ib_umem *umem, size_t mr_offset,
 				 size_t chunk_len);
+static int cnuas_send_atomic_ack(struct cnuas_qp *qp, u32 req_psn,
+				  u64 original_value);
 static void cnuas_rx_handle_read_req(struct cnuas_qp *qp,
 				      const struct cnuas_bth *bth,
 				      const u8 *payload, size_t payload_len);
@@ -247,7 +252,27 @@ static int cnuas_create_cq(struct ib_cq *ibcq,
 	if (num_entries > CNUAS_MAX_CQE)
 		return -EINVAL;
 
-	num_entries = roundup_pow_of_two(num_entries);
+	/*
+	 * IBA semantics: the consumer asks for AT LEAST `cqe` entries,
+	 * the HCA may provide more.  Real HW maps the CQE buffer to
+	 * userspace and userspace polls without an ioctl; CnuasNIC's
+	 * software model puts the buffer in kernel memory and forces
+	 * userspace through IB_USER_VERBS_CMD_POLL_CQ for each poll.
+	 *
+	 * For RC atomic / READ traffic the kernel can generate CQEs
+	 * faster than userspace can ioctl-poll them (each request's
+	 * response is processed entirely in our NAPI softirq, no
+	 * external network round-trip latency to throttle things), so
+	 * a CQ sized exactly == tx_depth races into overrun before
+	 * userspace drains.  Pad to 4x the requested depth (with a
+	 * 256-entry floor) so we have headroom for that race.  The
+	 * consumer's accounting still uses the value it requested, so
+	 * this is purely a safety net.
+	 */
+	num_entries = roundup_pow_of_two(max_t(u32, num_entries, 64));
+	num_entries = max_t(u32, num_entries * 4, 256);
+	if (num_entries > CNUAS_MAX_CQE)
+		num_entries = CNUAS_MAX_CQE;
 
 	cq->entries = kcalloc(num_entries, sizeof(struct cnuas_cqe), GFP_KERNEL);
 	if (!cq->entries)
@@ -1142,6 +1167,10 @@ static u8 cnuas_opcode_for_send_wr(const struct ib_send_wr *wr,
 				: CNUAS_OP_RC_RDMA_WRITE_ONLY;
 		case IB_WR_RDMA_READ:
 			return CNUAS_OP_RC_RDMA_READ_REQ;
+		case IB_WR_ATOMIC_CMP_AND_SWP:
+			return CNUAS_OP_RC_CMP_AND_SWAP;
+		case IB_WR_ATOMIC_FETCH_AND_ADD:
+			return CNUAS_OP_RC_FETCH_AND_ADD;
 		default:
 			return 0xff;
 		}
@@ -1309,6 +1338,56 @@ static int cnuas_register_read_inflight(struct cnuas_qp *qp,
 }
 
 /*
+ * Requester-side: register an outstanding RC atomic op.  Same
+ * slot table as RDMA READ since the requester-side state is
+ * identical (one pending request, response delivers into the
+ * local SGE).  The atomic ack carries an 8-byte AtomicAckETH
+ * holding the pre-image (the value at the target VA BEFORE the
+ * op took effect).  Per IBA C9-104, both CMP_SWAP and FETCH_ADD
+ * write the pre-image into the requester's local memory.
+ */
+static int cnuas_register_atomic_inflight(struct cnuas_qp *qp,
+					   const struct ib_send_wr *wr,
+					   u32 psn, u8 kind)
+{
+	const struct ib_sge *sge;
+	struct cnuas_mr *mr;
+	struct cnuas_read_inflight *slot;
+	unsigned long flags;
+	u32 idx;
+
+	if (!wr->num_sge)
+		return -EINVAL;
+	sge = &wr->sg_list[0];
+	if (sge->length < sizeof(u64))
+		return -EINVAL;     /* atomic pre-image is exactly 8 bytes */
+	mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
+	if (!mr || !mr->umem)
+		return -EINVAL;
+	if (sge->addr < mr->iova ||
+	    sge->addr + sizeof(u64) > mr->iova + mr->length)
+		return -EINVAL;
+
+	idx = psn & qp->read_inflight_mask;
+	spin_lock_irqsave(&qp->read_inflight_lock, flags);
+	slot = &qp->read_inflight[idx];
+	if (slot->valid) {
+		spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
+		return -EBUSY;
+	}
+	slot->valid = true;
+	slot->kind = kind;
+	slot->psn = psn & 0xffffff;
+	slot->wr_id = wr->wr_id;
+	slot->umem = mr->umem;
+	slot->mr_offset = sge->addr - mr->iova;
+	slot->length = sizeof(u64);     /* atomic pre-image */
+	slot->received = 0;
+	spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
+	return 0;
+}
+
+/*
  * Responder side: build and emit a READ_RESP frame carrying a
  * slice of our local MR.
  *
@@ -1419,6 +1498,158 @@ static int cnuas_send_read_resp(struct cnuas_qp *qp,
 	return ret < 0 ? ret : 0;
 }
 
+/*
+ * Map a single-packet "ONLY" RC opcode to its multi-packet siblings.
+ * Returns the FIRST/MIDDLE/LAST/ONLY opcode for a given fragment
+ * position.  Relies on the IBA layout where FIRST/MIDDLE/LAST/ONLY
+ * are contiguous values: SEND_FIRST..SEND_ONLY_IMM = 0x00..0x05,
+ * WRITE_FIRST..WRITE_ONLY_IMM = 0x06..0x0B.
+ *
+ * @only_op   the ONLY-or-ONLY_IMM opcode that cnuas_opcode_for_send_wr
+ *            returned (e.g. SEND_ONLY, SEND_ONLY_IMM, WRITE_ONLY,
+ *            WRITE_ONLY_IMM).
+ * @nfrags    total fragments this WR will produce (1 if no
+ *            fragmentation needed).
+ * @frag      0..nfrags-1.
+ */
+static u8 cnuas_frag_opcode(u8 only_op, u32 nfrags, u32 frag)
+{
+	bool has_imm = (only_op == CNUAS_OP_RC_SEND_ONLY_IMM) ||
+		       (only_op == CNUAS_OP_RC_RDMA_WRITE_ONLY_IMM);
+	u8 base;       /* FIRST opcode for the family */
+
+	if (nfrags == 1)
+		return only_op;
+
+	if (only_op == CNUAS_OP_RC_SEND_ONLY ||
+	    only_op == CNUAS_OP_RC_SEND_ONLY_IMM) {
+		base = CNUAS_OP_RC_SEND_FIRST;
+		if (frag == 0)
+			return base;                    /* FIRST */
+		if (frag + 1 < nfrags)
+			return base + 1;                /* MIDDLE */
+		return has_imm ? CNUAS_OP_RC_SEND_LAST_IMM
+			       : CNUAS_OP_RC_SEND_LAST;
+	}
+	/* WRITE family. */
+	base = CNUAS_OP_RC_RDMA_WRITE_FIRST;
+	if (frag == 0)
+		return base;                            /* FIRST */
+	if (frag + 1 < nfrags)
+		return base + 1;                        /* MIDDLE */
+	return has_imm ? CNUAS_OP_RC_RDMA_WRITE_LAST_IMM
+		       : CNUAS_OP_RC_RDMA_WRITE_LAST;
+}
+
+/*
+ * Responder side: build and push an RC ATOMIC_ACK frame back to
+ * the requester.  Wire layout:
+ *
+ *   [eth 14] [ipv4 20] [udp 8] [bth 12] [aeth 4]
+ *   [atomic_ack_eth 8] [icrc 4]
+ *
+ * The atomic ack uses the requester's ORIGINAL request PSN so it
+ * threads cleanly into the requester's unacked queue / inflight
+ * slot table -- same matching rule as a regular ACK.
+ *
+ * @original_value is the value AT THE TARGET VA BEFORE the
+ * responder applied the operation; per IBA C9-104 the requester
+ * stores this in its local SGE and uses it as the completion
+ * pre-image (libibverbs surfaces it as IBV_WC_COMP_SWAP /
+ * IBV_WC_FETCH_ADD result).
+ */
+static int cnuas_send_atomic_ack(struct cnuas_qp *qp, u32 req_psn,
+				  u64 original_value)
+{
+	struct cnuas_adapter *adapter;
+	struct net_device *netdev;
+	struct sk_buff *skb;
+	struct ethhdr *eth;
+	struct iphdr *iph;
+	struct udphdr *udph;
+	struct cnuas_bth *bth;
+	struct cnuas_aeth *aeth;
+	struct cnuas_atomic_ack_eth *aack;
+	u8 *icrc;
+	u32 frame_len;
+	__be32 src_ip;
+	int ret;
+
+	adapter = cnuas_net_get_primary_adapter();
+	if (!adapter)
+		return -ENETDOWN;
+	netdev = adapter->netdev;
+	if (!netif_running(netdev))
+		return -ENETDOWN;
+
+	src_ip = cnuas_select_src_ip(netdev);
+	if (!src_ip)
+		return -EADDRNOTAVAIL;
+
+	frame_len = ETH_HLEN + sizeof(*iph) + sizeof(*udph) +
+		    CNUAS_BTH_LEN + CNUAS_AETH_LEN +
+		    CNUAS_ATOMIC_ACK_ETH_LEN + CNUAS_ICRC_LEN;
+
+	skb = netdev_alloc_skb(netdev, frame_len + NET_IP_ALIGN);
+	if (!skb)
+		return -ENOMEM;
+	skb_reserve(skb, NET_IP_ALIGN);
+	skb->dev = netdev;
+	skb->protocol = htons(ETH_P_IP);
+
+	eth = skb_put(skb, ETH_HLEN);
+	memcpy(eth->h_dest, qp->dest_mac, ETH_ALEN);
+	memcpy(eth->h_source, netdev->dev_addr, ETH_ALEN);
+	eth->h_proto = htons(ETH_P_IP);
+
+	iph = skb_put(skb, sizeof(*iph));
+	memset(iph, 0, sizeof(*iph));
+	iph->version = 4;
+	iph->ihl = 5;
+	iph->tos = qp->traffic_class;
+	iph->tot_len = htons(sizeof(*iph) + sizeof(*udph) +
+			     CNUAS_BTH_LEN + CNUAS_AETH_LEN +
+			     CNUAS_ATOMIC_ACK_ETH_LEN +
+			     CNUAS_ICRC_LEN);
+	iph->frag_off = htons(IP_DF);
+	iph->ttl = qp->hop_limit ?: 64;
+	iph->protocol = IPPROTO_UDP;
+	iph->saddr = src_ip;
+	iph->daddr = qp->dest_ip;
+	iph->check = ip_fast_csum((u8 *)iph, iph->ihl);
+
+	udph = skb_put(skb, sizeof(*udph));
+	udph->source = htons(cnuas_udp_src_port(qp->qp_num,
+						 qp->dest_qp_num));
+	udph->dest = htons(CNUAS_ROCE_UDP_DPORT);
+	udph->len = htons(sizeof(*udph) + CNUAS_BTH_LEN +
+			  CNUAS_AETH_LEN +
+			  CNUAS_ATOMIC_ACK_ETH_LEN +
+			  CNUAS_ICRC_LEN);
+	udph->check = 0;
+
+	bth = skb_put(skb, CNUAS_BTH_LEN);
+	cnuas_bth_init(bth);
+	bth->opcode = CNUAS_OP_RC_ATOMIC_ACK;
+	cnuas_bth_set_dqpn(bth, qp->dest_qp_num);
+	cnuas_bth_set_psn(bth, req_psn);
+	cnuas_bth_set_ackreq(bth, false);
+
+	aeth = skb_put(skb, CNUAS_AETH_LEN);
+	cnuas_aeth_init(aeth);
+	cnuas_aeth_set_syndrome(aeth, CNUAS_AETH_ACK_OK);
+	cnuas_aeth_set_msn(aeth, req_psn);
+
+	aack = skb_put(skb, CNUAS_ATOMIC_ACK_ETH_LEN);
+	cnuas_atomic_ack_eth_set(aack, original_value);
+
+	icrc = skb_put(skb, CNUAS_ICRC_LEN);
+	memset(icrc, 0, CNUAS_ICRC_LEN);
+
+	ret = dev_queue_xmit(skb);
+	return ret < 0 ? ret : 0;
+}
+
 static int cnuas_post_send(struct ib_qp *ibqp,
 			    const struct ib_send_wr *wr,
 			    const struct ib_send_wr **bad_wr)
@@ -1469,11 +1700,10 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 		for (i = 0; i < wr->num_sge; i++)
 			payload_len += wr->sg_list[i].length;
 
-		/* H3: throttle against the send window so we don't run
-		 * the responder out of credits.  Phase H3.2 keeps the
-		 * window large (since we self-ACK immediately below)
-		 * but the check is here so Phase H3.3's real ACK loop
-		 * gets back-pressure for free.
+		/* READ_REQ is always a single packet (the response
+		 * stream is what gets fragmented, by the responder).
+		 * Same for any future atomic opcodes.  The SEND and
+		 * WRITE families take the fragmentation path below.
 		 */
 		if (only_op == CNUAS_OP_RC_RDMA_READ_REQ) {
 			struct sk_buff *skb;
@@ -1528,11 +1758,49 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 			continue;
 		}
 
-			/* READ_REQ: register the landing-buffer mapping
-			 * BEFORE enqueueing so the response can never
-			 * arrive into an unregistered slot.  Failure
-			 * here releases the skb and the (already
-			 * built) frame without ever touching the wire.
+		/* RC atomic: single-packet [BTH][AtomicETH][ICRC] frame,
+		 * always signaled (the consumer's landing buffer can't
+		 * be reused until the pre-image arrives in it).  The
+		 * builder is tiny because there's no fragmentation and
+		 * no SGE-payload copy -- the request is fully described
+		 * by the consumer-supplied (remote_addr, rkey, swap,
+		 * compare) tuple from struct ib_atomic_wr.
+		 */
+		if (only_op == CNUAS_OP_RC_CMP_AND_SWAP ||
+		    only_op == CNUAS_OP_RC_FETCH_AND_ADD) {
+			struct sk_buff *skb;
+			struct ethhdr *eth;
+			struct iphdr *iph;
+			struct udphdr *udph;
+			struct cnuas_bth *bth;
+			struct cnuas_atomic_eth *aeth_req;
+			u8 *icrc;
+			u32 psn = qp->next_psn;
+			u32 frame_len;
+			__be32 src_ip;
+			const struct ib_atomic_wr *awr = atomic_wr(wr);
+			u8 kind = (only_op == CNUAS_OP_RC_CMP_AND_SWAP) ?
+				  CNUAS_INFLIGHT_ATOMIC_CMP_SWP :
+				  CNUAS_INFLIGHT_ATOMIC_FETCH_ADD;
+			enum ib_wc_opcode wc_op =
+				(only_op == CNUAS_OP_RC_CMP_AND_SWAP) ?
+				IB_WC_COMP_SWAP : IB_WC_FETCH_ADD;
+
+			/* Atomics are tiny single-packet 28-byte BTH+
+			 * AtomicETH frames with a single 8-byte ack;
+			 * the responder turns each into a local
+			 * cmpxchg/atomic64_add_return.  Userspace
+			 * throttles via its own tx_depth accounting
+			 * (perftest, libfabric, MPI all do this).
+			 * We don't add a separate in_flight_wrs cap
+			 * here because in software-emulated execution
+			 * the producer can outrun the consumer's
+			 * ibv_poll_cq ioctl rate by a wide margin, and
+			 * an aggressive cap surfaces as spurious
+			 * ENOMEM at perfectly reasonable workloads.
+			 * The slot table (1024 entries) and the
+			 * unacked-list kmalloc are the natural
+			 * back-pressure points.
 			 */
 			src_ip = cnuas_select_src_ip(netdev);
 			if (!src_ip) {
@@ -1541,6 +1809,75 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 				break;
 			}
 
+			frame_len = ETH_HLEN + sizeof(*iph) +
+				    sizeof(*udph) + CNUAS_BTH_LEN +
+				    CNUAS_ATOMIC_ETH_LEN +
+				    CNUAS_ICRC_LEN;
+			skb = netdev_alloc_skb(netdev,
+					       frame_len + NET_IP_ALIGN);
+			if (!skb) {
+				ret = -ENOMEM;
+				*bad_wr = wr;
+				break;
+			}
+			skb_reserve(skb, NET_IP_ALIGN);
+			skb->dev = netdev;
+			skb->protocol = htons(ETH_P_IP);
+
+			eth = skb_put(skb, ETH_HLEN);
+			memcpy(eth->h_dest, qp->dest_mac, ETH_ALEN);
+			memcpy(eth->h_source, netdev->dev_addr, ETH_ALEN);
+			eth->h_proto = htons(ETH_P_IP);
+
+			iph = skb_put(skb, sizeof(*iph));
+			memset(iph, 0, sizeof(*iph));
+			iph->version = 4;
+			iph->ihl = 5;
+			iph->tos = qp->traffic_class;
+			iph->tot_len = htons(sizeof(*iph) + sizeof(*udph) +
+					     CNUAS_BTH_LEN +
+					     CNUAS_ATOMIC_ETH_LEN +
+					     CNUAS_ICRC_LEN);
+			iph->frag_off = htons(IP_DF);
+			iph->ttl = qp->hop_limit ?: 64;
+			iph->protocol = IPPROTO_UDP;
+			iph->saddr = src_ip;
+			iph->daddr = qp->dest_ip;
+			iph->check = ip_fast_csum((u8 *)iph, iph->ihl);
+
+			udph = skb_put(skb, sizeof(*udph));
+			udph->source = htons(cnuas_udp_src_port(
+				qp->qp_num, qp->dest_qp_num));
+			udph->dest = htons(CNUAS_ROCE_UDP_DPORT);
+			udph->len = htons(sizeof(*udph) + CNUAS_BTH_LEN +
+					  CNUAS_ATOMIC_ETH_LEN +
+					  CNUAS_ICRC_LEN);
+			udph->check = 0;
+
+			bth = skb_put(skb, CNUAS_BTH_LEN);
+			cnuas_bth_init(bth);
+			bth->opcode = only_op;
+			cnuas_bth_set_dqpn(bth, qp->dest_qp_num);
+			cnuas_bth_set_psn(bth, psn);
+			cnuas_bth_set_ackreq(bth, true);
+
+			aeth_req = skb_put(skb, CNUAS_ATOMIC_ETH_LEN);
+			cnuas_atomic_eth_set(aeth_req,
+					      awr->remote_addr,
+					      awr->rkey,
+					      awr->swap,
+					      awr->compare_add);
+
+			icrc = skb_put(skb, CNUAS_ICRC_LEN);
+			memset(icrc, 0, CNUAS_ICRC_LEN);
+
+			ret = cnuas_register_atomic_inflight(qp, wr, psn,
+							      kind);
+			if (ret) {
+				kfree_skb(skb);
+				*bad_wr = wr;
+				break;
+			}
 			ret = cnuas_qp_enqueue_unacked(qp, psn, wr->wr_id,
 							sizeof(u64), wc_op,
 							true /* signaled */,
@@ -2366,6 +2703,195 @@ finish:
 			 CNUAS_AETH_NAK_RKEY;
 		cnuas_qp_absorb_ack(qp, req_psn, syn);
 	}
+}
+
+/*
+ * Responder side: an RC atomic request (CMP_SWAP or FETCH_ADD)
+ * arrived.  Parse the AtomicETH, validate the rkey + 8-byte range
+ * against the local MR, apply the atomic op to the umem-backed
+ * memory under the requester's compare/swap or addend, and emit
+ * an ATOMIC_ACK carrying the pre-image.
+ *
+ * The atomic op runs inside the kernel against a kmap of the
+ * target umem page so the natural cmpxchg/atomic64_t paths apply.
+ * IBA C9-104 requires the operation be atomic with respect to
+ * concurrent CPU accesses on the responder; using cmpxchg /
+ * atomic64_add_return on the kernel mapping satisfies that on
+ * x86_64 (single-CPU-cache-line aligned access).  Operand and
+ * target are both 8 bytes aligned per IBA, the requester is
+ * responsible for that alignment and we NAK_RKEY otherwise.
+ */
+static void cnuas_rx_handle_atomic_req(struct cnuas_qp *qp,
+					const struct cnuas_bth *bth,
+					const u8 *payload, size_t payload_len)
+{
+	struct cnuas_dev *dev = qp->dev;
+	const struct cnuas_atomic_eth *aeth_req;
+	struct cnuas_mr *mr;
+	u64 va, swap_or_add, compare, original;
+	u32 rkey, req_psn;
+	u8 op = bth->opcode;
+	struct scatterlist *sgl;
+	unsigned int sgl_nents;
+	u64 *target_kaddr;
+	struct page *page;
+	unsigned int page_off;
+	int rcopy;
+
+	if (payload_len < CNUAS_ATOMIC_ETH_LEN) {
+		cnuas_send_ack(qp, cnuas_bth_get_psn(bth),
+				CNUAS_AETH_NAK_RKEY);
+		return;
+	}
+	aeth_req = (const struct cnuas_atomic_eth *)payload;
+	va = cnuas_atomic_eth_get_va(aeth_req);
+	rkey = cnuas_atomic_eth_get_rkey(aeth_req);
+	swap_or_add = cnuas_atomic_eth_get_swap_or_add(aeth_req);
+	compare = cnuas_atomic_eth_get_compare(aeth_req);
+	req_psn = cnuas_bth_get_psn(bth);
+
+	mr = xa_load(&dev->mr_xa, rkey);
+	if (!mr || mr->rkey != rkey || !mr->umem) {
+		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
+		return;
+	}
+	/* 8-byte natural alignment per IBA C9-? . */
+	if ((va & 7u) || va < mr->iova ||
+	    va + sizeof(u64) > mr->iova + mr->length) {
+		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
+		return;
+	}
+
+	/* Resolve the umem offset -> kernel page + offset.  We can't
+	 * use sg_pcopy_to_buffer here because we need an atomic RMW
+	 * on the underlying memory, not a copy.  Walk the umem
+	 * scatterlist once to find the page that contains
+	 * (va - mr->iova).
+	 */
+	{
+		u64 mr_off = va - mr->iova;
+		u64 cursor = 0;
+		int i;
+
+		sgl = mr->umem->sgt_append.sgt.sgl;
+		sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
+		page = NULL;
+		page_off = 0;
+		for (i = 0; i < (int)sgl_nents; i++) {
+			struct scatterlist *s = &sgl[i];
+			u64 sg_len = sg_dma_len(s) ?: s->length;
+
+			if (mr_off < cursor + sg_len) {
+				page = sg_page(s);
+				page_off = s->offset +
+					   (unsigned int)(mr_off - cursor);
+				break;
+			}
+			cursor += sg_len;
+		}
+	}
+	if (!page) {
+		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
+		return;
+	}
+	/* The 8-byte target must not straddle a page boundary -- IBA
+	 * 8-byte alignment guarantees this on the host page-size we
+	 * support (>=4K).  Refuse and NAK if a hostile sender
+	 * straddles. */
+	if (page_off > PAGE_SIZE - sizeof(u64)) {
+		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
+		return;
+	}
+
+	{
+		u8 *kbase = kmap_local_page(page);
+
+		target_kaddr = (u64 *)(kbase + page_off);
+		if (op == CNUAS_OP_RC_CMP_AND_SWAP) {
+			/* cmpxchg64: if *target == compare, set to swap;
+			 * returns the value that was at *target. */
+			original = cmpxchg(target_kaddr, compare,
+					   swap_or_add);
+		} else {
+			/* FETCH_AND_ADD: atomically add swap_or_add to
+			 * *target, return the pre-image. */
+			original = (u64)atomic64_fetch_add(
+					(s64)swap_or_add,
+					(atomic64_t *)target_kaddr);
+		}
+		kunmap_local(kbase);
+	}
+	(void)rcopy;
+
+	(void)cnuas_send_atomic_ack(qp, req_psn, original);
+}
+
+/*
+ * Requester side: an ATOMIC_ACK arrived.  Look up the matching
+ * inflight slot, copy the 8-byte pre-image from AtomicAckETH into
+ * the local SGE, retire the unacked WR (absorb_ack generates the
+ * IB_WC_COMP_SWAP / IB_WC_FETCH_ADD CQE based on the wc_opcode
+ * that post_send stashed when enqueueing).
+ */
+static void cnuas_rx_handle_atomic_ack(struct cnuas_qp *qp,
+					u32 ack_psn,
+					const u8 *payload, size_t payload_len)
+{
+	const struct cnuas_aeth *aeth;
+	const struct cnuas_atomic_ack_eth *aack;
+	struct cnuas_read_inflight *slot;
+	unsigned long flags;
+	u32 idx;
+	u8 syndrome;
+	u64 original;
+	struct scatterlist *sgl;
+	unsigned int sgl_nents;
+	int copied;
+	struct ib_umem *umem = NULL;
+	u64 mr_offset = 0;
+	u32 req_psn = 0;
+	bool found = false;
+
+	if (payload_len < CNUAS_AETH_LEN + CNUAS_ATOMIC_ACK_ETH_LEN)
+		return;
+	aeth = (const struct cnuas_aeth *)payload;
+	aack = (const struct cnuas_atomic_ack_eth *)
+		(payload + CNUAS_AETH_LEN);
+	syndrome = cnuas_aeth_get_syndrome(aeth);
+	original = cnuas_atomic_ack_eth_get(aack);
+
+	idx = ack_psn & qp->read_inflight_mask;
+	spin_lock_irqsave(&qp->read_inflight_lock, flags);
+	slot = &qp->read_inflight[idx];
+	if (slot->valid && slot->psn == ack_psn &&
+	    (slot->kind == CNUAS_INFLIGHT_ATOMIC_CMP_SWP ||
+	     slot->kind == CNUAS_INFLIGHT_ATOMIC_FETCH_ADD)) {
+		umem = slot->umem;
+		mr_offset = slot->mr_offset;
+		req_psn = slot->psn;
+		slot->valid = false;
+		slot->kind = CNUAS_INFLIGHT_NONE;
+		found = true;
+	}
+	spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
+
+	if (!found)
+		return;
+
+	/* Deliver the pre-image into the requester's local SGE. */
+	sgl = umem->sgt_append.sgt.sgl;
+	sgl_nents = umem->sgt_append.sgt.orig_nents;
+	copied = sg_pcopy_to_buffer(sgl, sgl_nents, &original,
+				    sizeof(original), mr_offset);
+	if (copied != sizeof(original))
+		syndrome = CNUAS_AETH_NAK_RKEY;
+
+	/* absorb_ack retires the unacked entry and emits the
+	 * IB_WC_COMP_SWAP / IB_WC_FETCH_ADD completion (wc_opcode
+	 * was set at post_send time).  Use the request PSN, not the
+	 * AETH MSN, so we match the right unacked entry.
+	 */
+	cnuas_qp_absorb_ack(qp, req_psn, syndrome);
 }
 
 static int cnuas_rocev2_rx(struct notifier_block *nb,
