@@ -9,6 +9,7 @@
 #include <linux/hash.h>
 #include <linux/xarray.h>
 #include <linux/timer.h>
+#include <linux/atomic.h>
 
 #include "cnuas_net.h"
 
@@ -65,6 +66,15 @@ struct cnuas_dev {
 	struct xarray mr_xa;
 
 	spinlock_t cq_lock;
+
+	/* ICRC validation counters (cnuasnic-icrc).  Bumped per-frame
+	 * by cnuas_validate_icrc when a non-zero ICRC fails to
+	 * match the computed value.  Visible to userspace via the
+	 * debugfs cnuas_ib/<ibdev>/icrc_drops file (if/when we add
+	 * a debugfs node); for now they're inspectable via
+	 * `cat /sys/kernel/debug/...` or kgdb.
+	 */
+	atomic64_t icrc_drops;
 };
 
 struct cnuas_ucontext {
@@ -339,6 +349,13 @@ struct cnuas_qp {
 	struct hlist_node hash_node;
 
 	enum ib_qp_type qp_type;
+
+	/* If non-NULL, this QP draws inbound SEND buffers from a
+	 * shared receive queue instead of its own recv_ring.  IBA
+	 * QP attr->srq is captured here at create_qp; once set, the
+	 * per-QP recv_ring is unused (NULL).
+	 */
+	struct cnuas_srq *srq;
 };
 
 struct cnuas_mr {
@@ -348,6 +365,36 @@ struct cnuas_mr {
 	u64 length;
 	u32 lkey;
 	u32 rkey;
+};
+
+/*
+ * Shared Receive Queue.  IBA semantics: a single recv ring that
+ * multiple QPs (within the same PD) draw incoming SEND payloads
+ * from.  Without SRQ each QP has its own dedicated recv_ring, so
+ * a server pattern with N clients posts N*depth buffers; SRQ lets
+ * it post one pool and any QP that needs a buffer consumes from
+ * that pool, which is the standard scaling pattern for libfabric
+ * verbs and MPI's RC fan-out.
+ *
+ * Implementation choice: same ring shape as struct cnuas_qp's
+ * recv_ring (power-of-two depth, head/tail indices, struct
+ * cnuas_recv_wqe per slot), just shared.  Locking is per-SRQ so
+ * multiple QPs can post + drain concurrently.
+ *
+ * Phase H5d: only the basic shape -- no event-driven SRQ limit
+ * watermark (modify_srq with attr->srq_limit is accepted but the
+ * SRQ_LIMIT_REACHED async event is not surfaced).  Real-world
+ * consumers we've seen (perftest's ibv_srq_pingpong) don't use
+ * the limit notification.
+ */
+struct cnuas_srq {
+	struct ib_srq ibsrq;
+	spinlock_t lock;
+	struct cnuas_recv_wqe *ring;
+	u32 ring_size;          /* power of two */
+	u32 head;               /* RX consumer (any bound QP) */
+	u32 tail;               /* post_srq_recv producer */
+	u32 srq_limit;          /* IBA modify_srq limit (informational only) */
 };
 
 static inline struct cnuas_dev *to_cnuas_dev(struct ib_device *ibdev)
@@ -383,6 +430,11 @@ static inline struct cnuas_ucontext *to_cnuas_ucontext(struct ib_ucontext *ibctx
 static inline struct cnuas_ah *to_cnuas_ah(struct ib_ah *ibah)
 {
 	return container_of(ibah, struct cnuas_ah, ibah);
+}
+
+static inline struct cnuas_srq *to_cnuas_srq(struct ib_srq *ibsrq)
+{
+	return container_of(ibsrq, struct cnuas_srq, ibsrq);
 }
 
 #endif
