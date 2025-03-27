@@ -8,6 +8,7 @@
 #include <linux/udp.h>
 #include <linux/notifier.h>
 #include <linux/scatterlist.h>
+#include <linux/crc32.h>
 #include <net/ip.h>
 #include <rdma/ib_verbs.h>
 #include <rdma/ib_user_verbs.h>
@@ -24,6 +25,160 @@ static struct cnuas_dev *cnuas_dev_instance;
 static inline struct cnuas_dev *cnuas_dev_get(void)
 {
 	return READ_ONCE(cnuas_dev_instance);
+}
+
+/* ---- RoCEv2 ICRC (cnuasnic-icrc) -------------------------------------
+ *
+ * IBA C5.2.5 / Annex A17.4.4 define ICRC as a CRC32 over the
+ * invariant header section.  For RoCEv2 over IPv4 that's:
+ *
+ *   pseudo-LRH (8 bytes of 0xff, replacing the IB LRH that doesn't
+ *               exist in RoCEv2; we fold this into the CRC seed)
+ *   IPv4 header  (with TTL, TOS, hdr-checksum all set to 0xff)
+ *   UDP header   (with UDP-checksum set to 0xff)
+ *   BTH          (with the resv8a byte set to 0xff)
+ *   ext-headers + payload (as-is)
+ *
+ * The starting CRC value 0xdebb20e3 is the well-known result of
+ * computing crc32_le over 8 bytes of 0xff starting from
+ * 0xffffffff (the canonical CRC32 seed).  rxe and mlx5 both use
+ * this exact constant; it's referenced in the IBA spec.
+ *
+ * On TX we compute the ICRC after building the rest of the frame
+ * (so the buffer already has the right BTH/RETH/AETH/payload),
+ * mask the variant fields in a SCRATCH copy of the headers, run
+ * the CRC, and write the result into the trailing 4-byte ICRC
+ * slot.  The masked copy is necessary because TTL/TOS/checksum
+ * legitimately change in transit; if we masked them in the wire
+ * skb itself the peer (or any L3 hop) would see broken IPv4.
+ *
+ * On RX we replay the same compute over the received frame and
+ * compare against the trailing 4 bytes.  Phase H5b ships
+ * compute-on-TX + validate-on-RX with drop-on-mismatch, but
+ * still accepts icrc == 0 as a legacy-compat path (older frames
+ * built before this commit have ICRC stubbed to zero).
+ */
+
+#define CNUAS_ICRC_SEED	0xdebb20e3
+
+static __le32 cnuas_compute_icrc(const struct sk_buff *skb,
+				  size_t l3_offset, size_t l3_len,
+				  size_t l4_offset, size_t l4_len,
+				  size_t bth_offset, size_t payload_len)
+{
+	u8 hdr_copy[sizeof(struct iphdr) + sizeof(struct udphdr) +
+		    CNUAS_BTH_LEN];
+	struct iphdr *iph_c;
+	struct udphdr *udph_c;
+	struct cnuas_bth *bth_c;
+	u32 crc = CNUAS_ICRC_SEED;
+	size_t hdr_len;
+
+	if (l3_len != sizeof(struct iphdr) ||
+	    l4_len != sizeof(struct udphdr))
+		return 0;       /* shouldn't happen; defensive */
+
+	hdr_len = l3_len + l4_len + CNUAS_BTH_LEN;
+	if (hdr_len > sizeof(hdr_copy))
+		return 0;
+
+	memcpy(hdr_copy, skb->data + l3_offset, l3_len);
+	memcpy(hdr_copy + l3_len, skb->data + l4_offset, l4_len);
+	memcpy(hdr_copy + l3_len + l4_len, skb->data + bth_offset,
+	       CNUAS_BTH_LEN);
+
+	iph_c = (struct iphdr *)hdr_copy;
+	udph_c = (struct udphdr *)(hdr_copy + l3_len);
+	bth_c = (struct cnuas_bth *)(hdr_copy + l3_len + l4_len);
+
+	/* Invariant-mask the IPv4 variant bytes. */
+	iph_c->ttl = 0xff;
+	iph_c->tos = 0xff;
+	iph_c->check = 0xffff;
+
+	/* UDP checksum: variant on transit. */
+	udph_c->check = 0xffff;
+
+	/* BTH resv8a: the high 8 bits of the be32 qpn word per IBA
+	 * BTH layout.  rxe ORs in ~BTH_QPN_MASK; we do the same.
+	 */
+	bth_c->qpn |= cpu_to_be32(0xff000000);
+
+	crc = crc32_le(crc, hdr_copy, hdr_len);
+
+	/* Continue the CRC over the rest of the frame: anything
+	 * between BTH and the trailing ICRC field.  That includes
+	 * RETH / AETH / AtomicETH / payload, all already in their
+	 * final form (no masking needed for those).
+	 */
+	if (payload_len)
+		crc = crc32_le(crc, skb->data + bth_offset + CNUAS_BTH_LEN,
+			       payload_len);
+
+	/* Final XOR with 0xffffffff per CRC32 convention; rxe does
+	 * `crc = ~crc;` immediately before writing.
+	 */
+	return cpu_to_le32(~crc);
+}
+
+/*
+ * Finalise the ICRC for a fully-assembled TX skb.  The skb must
+ * already have its trailing 4-byte ICRC slot allocated via
+ * skb_put; we compute the CRC over the masked headers + payload
+ * and stamp the result into that slot.
+ *
+ * Layout assumed: [eth ETH_HLEN][ip4 sizeof(iphdr)][udp sizeof(udphdr)]
+ *                 [bth CNUAS_BTH_LEN][... ext headers + payload ...]
+ *                 [icrc CNUAS_ICRC_LEN].
+ */
+static void cnuas_finalize_icrc(struct sk_buff *skb)
+{
+	size_t l3_off = ETH_HLEN;
+	size_t l4_off = l3_off + sizeof(struct iphdr);
+	size_t bth_off = l4_off + sizeof(struct udphdr);
+	size_t icrc_off;
+	size_t payload_len;
+	__le32 icrc;
+
+	if (skb->len < l3_off + sizeof(struct iphdr) +
+		       sizeof(struct udphdr) + CNUAS_BTH_LEN +
+		       CNUAS_ICRC_LEN)
+		return;
+
+	icrc_off = skb->len - CNUAS_ICRC_LEN;
+	payload_len = icrc_off - bth_off - CNUAS_BTH_LEN;
+
+	icrc = cnuas_compute_icrc(skb, l3_off, sizeof(struct iphdr),
+				   l4_off, sizeof(struct udphdr),
+				   bth_off, payload_len);
+	memcpy(skb->data + icrc_off, &icrc, CNUAS_ICRC_LEN);
+}
+
+/*
+ * Validate the ICRC on a received frame.  Returns true if the
+ * trailing 4 bytes match what we'd compute over the masked
+ * headers + payload, OR if the trailing 4 bytes are all zero
+ * (legacy compat: frames produced before this commit have icrc
+ * stubbed to zero and should still be accepted).
+ */
+static bool cnuas_validate_icrc(const struct sk_buff *skb,
+				 size_t l3_off, size_t l4_off,
+				 size_t bth_off, size_t icrc_off,
+				 size_t payload_len)
+{
+	__le32 got_le;
+	__le32 want_le;
+	u32 got;
+
+	memcpy(&got_le, skb->data + icrc_off, CNUAS_ICRC_LEN);
+	got = le32_to_cpu(got_le);
+	if (got == 0)
+		return true;    /* legacy-compat: accept icrc==0 */
+
+	want_le = cnuas_compute_icrc(skb, l3_off, sizeof(struct iphdr),
+				      l4_off, sizeof(struct udphdr),
+				      bth_off, payload_len);
+	return got_le == want_le;
 }
 
 /* Forward declarations: kept up here so any function below can
@@ -104,6 +259,13 @@ static int cnuas_query_device(struct ib_device *ibdev,
 	 */
 	attr->atomic_cap = IB_ATOMIC_HCA;
 	attr->max_pkeys = 1;
+	/* SRQ (cnuasnic-srq): one SRQ per PD is enough for any
+	 * single-server scaling pattern; cap is informational --
+	 * libibverbs uses it to size its internal handle table.
+	 */
+	attr->max_srq = CNUAS_MAX_QP;
+	attr->max_srq_wr = CNUAS_MAX_QP_WR;
+	attr->max_srq_sge = CNUAS_MAX_SGE;
 
 	return 0;
 }
@@ -440,8 +602,13 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 	/* Receive ring: power-of-two depth so head/tail indices wrap
 	 * cleanly under (idx & (size-1)).  attr->cap.max_recv_wr of
 	 * zero is legal (SQ-only QP) and yields a NULL ring.
+	 *
+	 * SRQ takes precedence: if the consumer bound an SRQ at QP
+	 * create time, the per-QP recv_ring is left NULL and inbound
+	 * SENDs draw from qp->srq instead (see cnuas_rx_handle_data).
 	 */
-	if (attr->cap.max_recv_wr) {
+	qp->srq = attr->srq ? to_cnuas_srq(attr->srq) : NULL;
+	if (!qp->srq && attr->cap.max_recv_wr) {
 		ring_size = roundup_pow_of_two(attr->cap.max_recv_wr);
 		qp->recv_ring = kcalloc(ring_size, sizeof(*qp->recv_ring),
 					GFP_KERNEL);
@@ -1143,6 +1310,7 @@ fill_icrc:
 	 */
 	icrc = skb_put(skb, CNUAS_ICRC_LEN);
 	memset(icrc, 0, CNUAS_ICRC_LEN);
+	cnuas_finalize_icrc(skb);
 
 	*out_skb = skb;
 	return 0;
@@ -1282,6 +1450,7 @@ static int cnuas_send_ack(struct cnuas_qp *qp, u32 ack_psn, u8 syndrome)
 
 	icrc = skb_put(skb, CNUAS_ICRC_LEN);
 	memset(icrc, 0, CNUAS_ICRC_LEN);
+	cnuas_finalize_icrc(skb);
 
 	ret = dev_queue_xmit(skb);
 	return ret < 0 ? ret : 0;
@@ -1493,6 +1662,7 @@ static int cnuas_send_read_resp(struct cnuas_qp *qp,
 
 	icrc = skb_put(skb, CNUAS_ICRC_LEN);
 	memset(icrc, 0, CNUAS_ICRC_LEN);
+	cnuas_finalize_icrc(skb);
 
 	ret = dev_queue_xmit(skb);
 	return ret < 0 ? ret : 0;
@@ -1645,6 +1815,7 @@ static int cnuas_send_atomic_ack(struct cnuas_qp *qp, u32 req_psn,
 
 	icrc = skb_put(skb, CNUAS_ICRC_LEN);
 	memset(icrc, 0, CNUAS_ICRC_LEN);
+	cnuas_finalize_icrc(skb);
 
 	ret = dev_queue_xmit(skb);
 	return ret < 0 ? ret : 0;
@@ -1870,6 +2041,7 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 
 			icrc = skb_put(skb, CNUAS_ICRC_LEN);
 			memset(icrc, 0, CNUAS_ICRC_LEN);
+			cnuas_finalize_icrc(skb);
 
 			ret = cnuas_register_atomic_inflight(qp, wr, psn,
 							      kind);
@@ -2027,6 +2199,264 @@ static struct cnuas_mr *cnuas_mr_lookup_by_lkey(struct cnuas_qp *qp,
 	return mr;
 }
 
+/*
+ * Recv-WQE pop helpers.
+ *
+ * Each QP either owns a private recv_ring or borrows one from a
+ * shared SRQ (qp->srq != NULL).  Three RX call sites in
+ * cnuas_rx_handle_data need to "peek then commit" a recv WQE
+ * (because we want to validate the payload-vs-slot.length BEFORE
+ * advancing head).  These helpers keep that two-step under the
+ * right lock for whichever backing ring the QP uses.
+ *
+ * Returns true on success and copies the slot contents into
+ * *out_slot; on empty, returns false (caller sends RNR or sets
+ * up rx_msg as appropriate).  If true and the caller decides to
+ * commit (typical: copy succeeded), it calls
+ * cnuas_qp_recv_commit().  If the caller bails (e.g. payload
+ * too large), DO NOT commit -- the slot remains at the head of
+ * the ring for the peer's retransmit.
+ */
+struct cnuas_recv_pop {
+	struct cnuas_recv_wqe slot;
+	bool from_srq;
+};
+
+static bool cnuas_qp_recv_peek(struct cnuas_qp *qp,
+				struct cnuas_recv_pop *out,
+				unsigned long *flags_out)
+{
+	if (qp->srq) {
+		struct cnuas_srq *srq = qp->srq;
+		u32 idx;
+
+		spin_lock_irqsave(&srq->lock, *flags_out);
+		if (srq->head == srq->tail) {
+			spin_unlock_irqrestore(&srq->lock, *flags_out);
+			return false;
+		}
+		idx = srq->head & (srq->ring_size - 1);
+		out->slot = srq->ring[idx];
+		out->from_srq = true;
+		/* Note: spinlock held by caller until commit/bail. */
+		return true;
+	}
+
+	spin_lock_irqsave(&qp->rq_lock, *flags_out);
+	if (!qp->recv_ring || qp->recv_head == qp->recv_tail) {
+		spin_unlock_irqrestore(&qp->rq_lock, *flags_out);
+		return false;
+	}
+	{
+		u32 idx = qp->recv_head & (qp->recv_ring_size - 1);
+
+		out->slot = qp->recv_ring[idx];
+	}
+	out->from_srq = false;
+	return true;
+}
+
+static void cnuas_qp_recv_commit(struct cnuas_qp *qp,
+				  struct cnuas_recv_pop *pop,
+				  unsigned long flags)
+{
+	if (pop->from_srq) {
+		struct cnuas_srq *srq = qp->srq;
+		u32 idx = srq->head & (srq->ring_size - 1);
+
+		srq->ring[idx].used = 0;
+		srq->head++;
+		spin_unlock_irqrestore(&srq->lock, flags);
+	} else {
+		u32 idx = qp->recv_head & (qp->recv_ring_size - 1);
+
+		qp->recv_ring[idx].used = 0;
+		qp->recv_head++;
+		spin_unlock_irqrestore(&qp->rq_lock, flags);
+	}
+}
+
+static void cnuas_qp_recv_bail(struct cnuas_qp *qp,
+				struct cnuas_recv_pop *pop,
+				unsigned long flags)
+{
+	if (pop->from_srq)
+		spin_unlock_irqrestore(&qp->srq->lock, flags);
+	else
+		spin_unlock_irqrestore(&qp->rq_lock, flags);
+}
+
+/* ---- SRQ verbs (cnuasnic-srq) -----------------------------------------
+ *
+ * A Shared Receive Queue is a recv ring that multiple QPs (within
+ * the same PD) draw inbound SEND buffers from instead of each
+ * having their own per-QP recv_ring.  This is the scaling pattern
+ * for any server with many client QPs: post once into the SRQ pool,
+ * any client that arrives consumes from the pool.
+ *
+ * Implementation:
+ *   - struct cnuas_srq holds a private power-of-two ring identical
+ *     in shape to a QP's recv_ring, plus its own spinlock.
+ *   - create_qp captures attr->srq into qp->srq; if set, the QP's
+ *     own recv_ring is left NULL.
+ *   - cnuas_rx_handle_data's three SEND-consume call sites use the
+ *     recv_peek/commit/bail helpers above which transparently pick
+ *     qp->srq->ring when set.
+ *
+ * Not implemented in this revision: the SRQ_LIMIT_REACHED async
+ * event.  modify_srq accepts attr->srq_limit (stored as
+ * informational) but we don't fire an event when head crosses below
+ * it.  No consumer in our gate set (ibv_srq_pingpong) uses the
+ * event; defer until something does.
+ */
+
+static int cnuas_create_srq(struct ib_srq *ibsrq,
+			     struct ib_srq_init_attr *attr,
+			     struct ib_udata *udata)
+{
+	struct cnuas_srq *srq = to_cnuas_srq(ibsrq);
+	u32 size;
+
+	if (attr->srq_type != IB_SRQT_BASIC)
+		return -EOPNOTSUPP;
+	if (attr->attr.max_wr == 0 || attr->attr.max_wr > CNUAS_MAX_QP_WR)
+		return -EINVAL;
+	if (attr->attr.max_sge < 1 || attr->attr.max_sge > CNUAS_MAX_SGE)
+		return -EINVAL;
+
+	size = roundup_pow_of_two(attr->attr.max_wr);
+	srq->ring = kcalloc(size, sizeof(*srq->ring), GFP_KERNEL);
+	if (!srq->ring)
+		return -ENOMEM;
+	srq->ring_size = size;
+	srq->head = 0;
+	srq->tail = 0;
+	srq->srq_limit = attr->attr.srq_limit;
+	spin_lock_init(&srq->lock);
+
+	/* Report the actually-allocated depth back to userspace; the
+	 * consumer's local accounting then matches our ring.  We
+	 * leave max_sge as-requested -- post_srq_recv only honours
+	 * sg_list[0] (matches the QP-private path).
+	 */
+	attr->attr.max_wr = size;
+	return 0;
+}
+
+static int cnuas_modify_srq(struct ib_srq *ibsrq, struct ib_srq_attr *attr,
+			     enum ib_srq_attr_mask attr_mask,
+			     struct ib_udata *udata)
+{
+	struct cnuas_srq *srq = to_cnuas_srq(ibsrq);
+
+	if (attr_mask & IB_SRQ_MAX_WR) {
+		/* Resizing a live SRQ is messy (would need to migrate
+		 * pending entries) and no consumer we care about does
+		 * it.  Refuse with -ENOSYS rather than silently
+		 * ignoring it.
+		 */
+		return -ENOSYS;
+	}
+	if (attr_mask & IB_SRQ_LIMIT)
+		srq->srq_limit = attr->srq_limit;
+	return 0;
+}
+
+static int cnuas_query_srq(struct ib_srq *ibsrq, struct ib_srq_attr *attr)
+{
+	struct cnuas_srq *srq = to_cnuas_srq(ibsrq);
+
+	attr->max_wr = srq->ring_size;
+	attr->max_sge = 1;     /* matches what post_srq_recv honours */
+	attr->srq_limit = srq->srq_limit;
+	return 0;
+}
+
+static int cnuas_destroy_srq(struct ib_srq *ibsrq, struct ib_udata *udata)
+{
+	struct cnuas_srq *srq = to_cnuas_srq(ibsrq);
+
+	/* Caller (ib_core) guarantees no QPs reference us by the
+	 * time destroy_srq runs (it tears down QPs first).  Just
+	 * free the ring; the surrounding ibsrq embedded object is
+	 * freed by the verbs core.
+	 */
+	kfree(srq->ring);
+	srq->ring = NULL;
+	srq->ring_size = 0;
+	return 0;
+}
+
+static int cnuas_post_srq_recv(struct ib_srq *ibsrq,
+				const struct ib_recv_wr *wr,
+				const struct ib_recv_wr **bad_wr)
+{
+	struct cnuas_srq *srq = to_cnuas_srq(ibsrq);
+	struct cnuas_dev *dev = cnuas_dev_get();
+	unsigned long flags;
+	int ret = 0;
+
+	if (!dev) {
+		*bad_wr = wr;
+		return -ENETDOWN;
+	}
+
+	spin_lock_irqsave(&srq->lock, flags);
+
+	while (wr) {
+		struct cnuas_recv_wqe *slot;
+		const struct ib_sge *sge;
+		struct cnuas_mr *mr;
+		u32 idx;
+
+		if (srq->tail - srq->head >= srq->ring_size) {
+			ret = -ENOMEM;
+			*bad_wr = wr;
+			break;
+		}
+
+		if (wr->num_sge < 1) {
+			ret = -EINVAL;
+			*bad_wr = wr;
+			break;
+		}
+
+		sge = &wr->sg_list[0];
+		/* MR lookup goes via the device's global xarray
+		 * (lkey -> cnuas_mr); the SRQ is per-PD but MRs are
+		 * per-device.  Same code path as the QP-private
+		 * post_recv just dispatched without a QP context.
+		 */
+		mr = xa_load(&dev->mr_xa, sge->lkey);
+		if (!mr || mr->lkey != sge->lkey || !mr->umem) {
+			ret = -EINVAL;
+			*bad_wr = wr;
+			break;
+		}
+		if (sge->addr < mr->iova ||
+		    sge->addr + sge->length > mr->iova + mr->length) {
+			ret = -EINVAL;
+			*bad_wr = wr;
+			break;
+		}
+
+		idx = srq->tail & (srq->ring_size - 1);
+		slot = &srq->ring[idx];
+		slot->wr_id = wr->wr_id;
+		slot->umem = mr->umem;
+		slot->mr_offset = sge->addr - mr->iova;
+		slot->length = sge->length;
+		slot->used = 1;
+		smp_wmb();
+		srq->tail++;
+
+		wr = wr->next;
+	}
+
+	spin_unlock_irqrestore(&srq->lock, flags);
+	return ret;
+}
+
 static int cnuas_post_recv(struct ib_qp *ibqp,
 			    const struct ib_recv_wr *wr,
 			    const struct ib_recv_wr **bad_wr)
@@ -2034,6 +2464,15 @@ static int cnuas_post_recv(struct ib_qp *ibqp,
 	struct cnuas_qp *qp = to_cnuas_qp(ibqp);
 	unsigned long flags;
 	int ret = 0;
+
+	if (qp->srq) {
+		/* Per IBA: post_recv on an SRQ-backed QP is illegal;
+		 * the consumer must use post_srq_recv on the SRQ
+		 * directly.  Surface as -EINVAL to match mlx5/rxe.
+		 */
+		*bad_wr = wr;
+		return -EINVAL;
+	}
 
 	if (!qp->recv_ring) {
 		*bad_wr = wr;
@@ -2161,11 +2600,9 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 				 const u8 *payload, size_t payload_len,
 				 u32 psn)
 {
-	struct cnuas_recv_wqe *slot;
 	struct scatterlist *sgl;
 	unsigned int sgl_nents;
 	u64 wr_id;
-	u32 idx;
 	int ret;
 	u8 op = bth->opcode;
 	bool ack_req = !!(be32_to_cpu(bth->apsn) & 0x80000000u);
@@ -2338,21 +2775,18 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 			 * (the dma_length) goes in the CQE byte_len. */
 			if (is_last)
 				total = qp->rx_msg.received;
-			spin_lock(&qp->rq_lock);
-			if (qp->recv_head != qp->recv_tail) {
-				idx = qp->recv_head &
-				      (qp->recv_ring_size - 1);
-				slot = &qp->recv_ring[idx];
-				wr_id = slot->wr_id;
-				slot->used = 0;
-				qp->recv_head++;
-				spin_unlock(&qp->rq_lock);
-				cnuas_cq_add_entry(
-					qp->recv_cq, qp->qp_num,
-					wr_id, total, IB_WC_SUCCESS,
-					IB_WC_RECV_RDMA_WITH_IMM);
-			} else {
-				spin_unlock(&qp->rq_lock);
+			{
+				struct cnuas_recv_pop pop;
+				unsigned long lflags;
+
+				if (cnuas_qp_recv_peek(qp, &pop, &lflags)) {
+					wr_id = pop.slot.wr_id;
+					cnuas_qp_recv_commit(qp, &pop, lflags);
+					cnuas_cq_add_entry(
+						qp->recv_cq, qp->qp_num,
+						wr_id, total, IB_WC_SUCCESS,
+						IB_WC_RECV_RDMA_WITH_IMM);
+				}
 			}
 		}
 
@@ -2367,38 +2801,35 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 	/* ---- SEND family -------------------------------------- */
 	if (is_only) {
 		/* Fast path: single-packet SEND, fully self-contained. */
-		spin_lock(&qp->rq_lock);
-		if (qp->recv_head == qp->recv_tail) {
-			spin_unlock(&qp->rq_lock);
+		struct cnuas_recv_pop pop;
+		unsigned long lflags;
+
+		if (!cnuas_qp_recv_peek(qp, &pop, &lflags)) {
 			cnuas_send_ack(qp, psn,
 					CNUAS_AETH_CODE_RNR |
 					(qp->min_rnr_timer & 0x1f));
 			return 0;
 		}
-		idx = qp->recv_head & (qp->recv_ring_size - 1);
-		slot = &qp->recv_ring[idx];
 
-		if (payload_len > slot->length) {
-			spin_unlock(&qp->rq_lock);
+		if (payload_len > pop.slot.length) {
+			cnuas_qp_recv_bail(qp, &pop, lflags);
 			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
 			return 0;
 		}
 
-		sgl = slot->umem->sgt_append.sgt.sgl;
-		sgl_nents = slot->umem->sgt_append.sgt.orig_nents;
+		sgl = pop.slot.umem->sgt_append.sgt.sgl;
+		sgl_nents = pop.slot.umem->sgt_append.sgt.orig_nents;
 		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
 					   (void *)payload, payload_len,
-					   slot->mr_offset);
+					   pop.slot.mr_offset);
 		if (ret != payload_len) {
-			spin_unlock(&qp->rq_lock);
+			cnuas_qp_recv_bail(qp, &pop, lflags);
 			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
 			return 0;
 		}
-		wr_id = slot->wr_id;
-		slot->used = 0;
-		qp->recv_head++;
+		wr_id = pop.slot.wr_id;
+		cnuas_qp_recv_commit(qp, &pop, lflags);
 		qp->expected_psn = (psn + 1) & 0xffffff;
-		spin_unlock(&qp->rq_lock);
 
 		cnuas_cq_add_entry(qp->recv_cq, qp->qp_num, wr_id,
 				    payload_len, IB_WC_SUCCESS,
@@ -2414,29 +2845,27 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 	 * into rx_msg so MIDDLE/LAST can keep writing.
 	 */
 	if (is_first) {
-		spin_lock(&qp->rq_lock);
-		if (qp->recv_head == qp->recv_tail) {
-			spin_unlock(&qp->rq_lock);
+		struct cnuas_recv_pop pop;
+		unsigned long lflags;
+
+		if (!cnuas_qp_recv_peek(qp, &pop, &lflags)) {
 			cnuas_send_ack(qp, psn,
 					CNUAS_AETH_CODE_RNR |
 					(qp->min_rnr_timer & 0x1f));
 			return 0;
 		}
-		idx = qp->recv_head & (qp->recv_ring_size - 1);
-		slot = &qp->recv_ring[idx];
-
-		if (payload_len > slot->length) {
-			spin_unlock(&qp->rq_lock);
+		if (payload_len > pop.slot.length) {
+			cnuas_qp_recv_bail(qp, &pop, lflags);
 			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
 			return 0;
 		}
-		sgl = slot->umem->sgt_append.sgt.sgl;
-		sgl_nents = slot->umem->sgt_append.sgt.orig_nents;
+		sgl = pop.slot.umem->sgt_append.sgt.sgl;
+		sgl_nents = pop.slot.umem->sgt_append.sgt.orig_nents;
 		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
 					   (void *)payload, payload_len,
-					   slot->mr_offset);
+					   pop.slot.mr_offset);
 		if (ret != payload_len) {
-			spin_unlock(&qp->rq_lock);
+			cnuas_qp_recv_bail(qp, &pop, lflags);
 			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
 			return 0;
 		}
@@ -2450,15 +2879,13 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 		qp->rx_msg.active = true;
 		qp->rx_msg.is_send = true;
 		qp->rx_msg.wants_imm = false;  /* set if LAST_IMM */
-		qp->rx_msg.wr_id = slot->wr_id;
-		qp->rx_msg.umem = slot->umem;
-		qp->rx_msg.base_mr_offset = slot->mr_offset;
-		qp->rx_msg.expected_total = slot->length;
+		qp->rx_msg.wr_id = pop.slot.wr_id;
+		qp->rx_msg.umem = pop.slot.umem;
+		qp->rx_msg.base_mr_offset = pop.slot.mr_offset;
+		qp->rx_msg.expected_total = pop.slot.length;
 		qp->rx_msg.received = payload_len;
-		slot->used = 0;
-		qp->recv_head++;
+		cnuas_qp_recv_commit(qp, &pop, lflags);
 		qp->expected_psn = (psn + 1) & 0xffffff;
-		spin_unlock(&qp->rq_lock);
 
 		if (ack_req)
 			cnuas_send_ack(qp, psn, CNUAS_AETH_ACK_OK);
@@ -2963,6 +3390,23 @@ static int cnuas_rocev2_rx(struct notifier_block *nb,
 	if (!dev)
 		return NOTIFY_DONE;
 
+	/* ICRC validation (cnuasnic-icrc): protects every RC datapath
+	 * frame against in-flight corruption introduced by the
+	 * userspace switch (eg a buggy classifier rewriting a
+	 * header).  Frames produced before this commit shipped
+	 * with icrc==0; cnuas_validate_icrc accepts that as
+	 * legacy-compat so we don't break interop with older
+	 * peer kernels still in the field.
+	 */
+	if (!cnuas_validate_icrc(skb, l3, l4, bth_off,
+				  payload_off + payload_len,
+				  payload_len)) {
+		atomic64_inc(&dev->icrc_drops);
+		pr_warn_ratelimited("cnuas_ib: ICRC mismatch dropping frame op=0x%x psn=0x%x\n",
+				    opcode, psn);
+		goto drop;
+	}
+
 	rcu_read_lock();
 	qp = NULL;
 	{
@@ -3134,11 +3578,18 @@ static const struct ib_device_ops cnuas_ib_ops = {
 	.post_send = cnuas_post_send,
 	.post_recv = cnuas_post_recv,
 
+	.create_srq = cnuas_create_srq,
+	.modify_srq = cnuas_modify_srq,
+	.query_srq = cnuas_query_srq,
+	.destroy_srq = cnuas_destroy_srq,
+	.post_srq_recv = cnuas_post_srq_recv,
+
 	INIT_RDMA_OBJ_SIZE(ib_ucontext, cnuas_ucontext, ibucontext),
 	INIT_RDMA_OBJ_SIZE(ib_pd, cnuas_pd, ibpd),
 	INIT_RDMA_OBJ_SIZE(ib_ah, cnuas_ah, ibah),
 	INIT_RDMA_OBJ_SIZE(ib_cq, cnuas_cq, ibcq),
 	INIT_RDMA_OBJ_SIZE(ib_qp, cnuas_qp, ibqp),
+	INIT_RDMA_OBJ_SIZE(ib_srq, cnuas_srq, ibsrq),
 };
 
 static int __init cnuas_ib_init(void)
@@ -3163,6 +3614,7 @@ static int __init cnuas_ib_init(void)
 		INIT_HLIST_HEAD(&dev->qp_hash[i]);
 	xa_init_flags(&dev->mr_xa, XA_FLAGS_ALLOC1);
 	spin_lock_init(&dev->cq_lock);
+	atomic64_set(&dev->icrc_drops, 0);
 
 	dev->ibdev.node_type = RDMA_NODE_IB_CA;
 	dev->ibdev.phys_port_cnt = 1;
@@ -3182,7 +3634,12 @@ static int __init cnuas_ib_init(void)
 		BIT_ULL(IB_USER_VERBS_CMD_POST_SEND) |
 		BIT_ULL(IB_USER_VERBS_CMD_POST_RECV) |
 		BIT_ULL(IB_USER_VERBS_CMD_REQ_NOTIFY_CQ) |
-		BIT_ULL(IB_USER_VERBS_CMD_POLL_CQ);
+		BIT_ULL(IB_USER_VERBS_CMD_POLL_CQ) |
+		BIT_ULL(IB_USER_VERBS_CMD_CREATE_SRQ) |
+		BIT_ULL(IB_USER_VERBS_CMD_MODIFY_SRQ) |
+		BIT_ULL(IB_USER_VERBS_CMD_QUERY_SRQ) |
+		BIT_ULL(IB_USER_VERBS_CMD_DESTROY_SRQ) |
+		BIT_ULL(IB_USER_VERBS_CMD_POST_SRQ_RECV);
 
 	ib_set_device_ops(&dev->ibdev, &cnuas_ib_ops);
 
