@@ -172,6 +172,67 @@ static int cnuas_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr,
 	return ibv_cmd_post_recv(qp, wr, bad_wr);
 }
 
+/* ---- SRQ (cnuasnic-srq) ----------------------------------------------
+ * Thin trampolines through ibv_cmd_*; the kernel does the ring
+ * management and the WR dispatch.  See kernel cnuas_ib.c for the
+ * server-side semantics (one SRQ per PD, multiple QPs draw from
+ * the shared ring).
+ */
+struct cnuas_srq {
+	struct ibv_srq ibv_srq;
+};
+
+static struct ibv_srq *cnuas_create_srq(struct ibv_pd *pd,
+					 struct ibv_srq_init_attr *attr)
+{
+	struct cnuas_srq *srq;
+	struct ibv_create_srq cmd;
+	struct ib_uverbs_create_srq_resp resp;
+
+	srq = calloc(1, sizeof(*srq));
+	if (!srq)
+		return NULL;
+	if (ibv_cmd_create_srq(pd, &srq->ibv_srq, attr,
+			       &cmd, sizeof(cmd),
+			       &resp, sizeof(resp))) {
+		free(srq);
+		return NULL;
+	}
+	return &srq->ibv_srq;
+}
+
+static int cnuas_modify_srq(struct ibv_srq *srq,
+			     struct ibv_srq_attr *attr, int attr_mask)
+{
+	struct ibv_modify_srq cmd;
+
+	return ibv_cmd_modify_srq(srq, attr, attr_mask, &cmd, sizeof(cmd));
+}
+
+static int cnuas_query_srq(struct ibv_srq *srq, struct ibv_srq_attr *attr)
+{
+	struct ibv_query_srq cmd;
+
+	return ibv_cmd_query_srq(srq, attr, &cmd, sizeof(cmd));
+}
+
+static int cnuas_destroy_srq(struct ibv_srq *ibv_srq)
+{
+	struct cnuas_srq *srq = container_of(ibv_srq, struct cnuas_srq,
+					      ibv_srq);
+	int rv = ibv_cmd_destroy_srq(ibv_srq);
+
+	if (!rv)
+		free(srq);
+	return rv;
+}
+
+static int cnuas_post_srq_recv(struct ibv_srq *srq, struct ibv_recv_wr *wr,
+				struct ibv_recv_wr **bad_wr)
+{
+	return ibv_cmd_post_srq_recv(srq, wr, bad_wr);
+}
+
 static const struct verbs_context_ops cnuas_ctx_ops = {
 	.query_device_ex = cnuas_query_device,
 	.query_port = cnuas_query_port,
@@ -188,6 +249,11 @@ static const struct verbs_context_ops cnuas_ctx_ops = {
 	.destroy_qp = cnuas_destroy_qp,
 	.post_send = cnuas_post_send,
 	.post_recv = cnuas_post_recv,
+	.create_srq = cnuas_create_srq,
+	.modify_srq = cnuas_modify_srq,
+	.query_srq = cnuas_query_srq,
+	.destroy_srq = cnuas_destroy_srq,
+	.post_srq_recv = cnuas_post_srq_recv,
 	.free_context = cnuas_free_context,
 };
 
