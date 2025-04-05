@@ -34,6 +34,10 @@ struct cnuas_mr {
 	struct verbs_mr vmr;
 };
 
+struct cnuas_srq {
+	struct ibv_srq ibsrq;
+};
+
 static int cnuas_query_device(struct ibv_context *ctx,
 			       const struct ibv_query_device_ex_input *input,
 			       struct ibv_device_attr_ex *attr,
@@ -216,6 +220,63 @@ static int cnuas_dereg_mr(struct verbs_mr *vmr)
 	return ret;
 }
 
+/* SRQ thin wrappers: the kernel does the work; we just allocate
+ * the user-space ibv_srq handle and forward each verb through the
+ * standard ibv_cmd_* trampoline. */
+
+static struct ibv_srq *cnuas_create_srq(struct ibv_pd *pd,
+					 struct ibv_srq_init_attr *attr)
+{
+	struct cnuas_srq *srq;
+	struct ibv_create_srq cmd;
+	struct ib_uverbs_create_srq_resp resp;
+
+	srq = calloc(1, sizeof(*srq));
+	if (!srq)
+		return NULL;
+	if (ibv_cmd_create_srq(pd, &srq->ibsrq, attr,
+			       &cmd, sizeof(cmd),
+			       &resp, sizeof(resp))) {
+		free(srq);
+		return NULL;
+	}
+	return &srq->ibsrq;
+}
+
+static int cnuas_modify_srq(struct ibv_srq *ibsrq,
+			     struct ibv_srq_attr *attr, int attr_mask)
+{
+	struct ibv_modify_srq cmd;
+
+	return ibv_cmd_modify_srq(ibsrq, attr, attr_mask,
+				  &cmd, sizeof(cmd));
+}
+
+static int cnuas_query_srq(struct ibv_srq *ibsrq, struct ibv_srq_attr *attr)
+{
+	struct ibv_query_srq cmd;
+
+	return ibv_cmd_query_srq(ibsrq, attr, &cmd, sizeof(cmd));
+}
+
+static int cnuas_destroy_srq(struct ibv_srq *ibsrq)
+{
+	struct cnuas_srq *srq = container_of(ibsrq, struct cnuas_srq, ibsrq);
+	int ret;
+
+	ret = ibv_cmd_destroy_srq(ibsrq);
+	if (!ret)
+		free(srq);
+	return ret;
+}
+
+static int cnuas_post_srq_recv(struct ibv_srq *ibsrq,
+				struct ibv_recv_wr *wr,
+				struct ibv_recv_wr **bad_wr)
+{
+	return ibv_cmd_post_srq_recv(ibsrq, wr, bad_wr);
+}
+
 static const struct verbs_context_ops cnuas_ctx_ops = {
 	.query_device_ex = cnuas_query_device,
 	.query_port = cnuas_query_port,
@@ -230,6 +291,11 @@ static const struct verbs_context_ops cnuas_ctx_ops = {
 	.destroy_qp = cnuas_destroy_qp,
 	.post_send = cnuas_post_send,
 	.post_recv = cnuas_post_recv,
+	.create_srq = cnuas_create_srq,
+	.modify_srq = cnuas_modify_srq,
+	.query_srq = cnuas_query_srq,
+	.destroy_srq = cnuas_destroy_srq,
+	.post_srq_recv = cnuas_post_srq_recv,
 	.reg_mr = cnuas_reg_mr,
 	.dereg_mr = cnuas_dereg_mr,
 };
