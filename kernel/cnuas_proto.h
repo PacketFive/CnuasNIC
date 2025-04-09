@@ -108,6 +108,51 @@ struct cnuas_atomic_ack_eth {
 
 #define CNUAS_ATOMIC_ACK_ETH_LEN	sizeof(struct cnuas_atomic_ack_eth)
 
+/*
+ * Datagram Extended Transport Header (IBA §9.5.7) -- 8 bytes,
+ * follows BTH for every UD frame.
+ *
+ *   qkey      4 bytes  Q_Key the sender used to authorise delivery
+ *                       to the dest UD QPN; receiver matches against
+ *                       qp->qkey (latched at modify_qp(RTR)).
+ *   resv8     1 byte   reserved
+ *   src_qp    3 bytes  source UD QP number (big-endian, padded with
+ *                       a zero high byte at write time so the wire
+ *                       layout matches the resv8|src_qp(24) format).
+ *
+ * Stored as two be32 words; helpers below mask/shift to keep call
+ * sites readable.
+ */
+struct cnuas_deth {
+	__be32 qkey;
+	__be32 src_qp;	/* resv8(8) | src_qp(24) */
+} __packed;
+
+#define CNUAS_DETH_LEN		sizeof(struct cnuas_deth)
+
+static inline void cnuas_deth_set(struct cnuas_deth *d, u32 qkey,
+				   u32 src_qp)
+{
+	d->qkey = cpu_to_be32(qkey);
+	d->src_qp = cpu_to_be32(src_qp & 0x00ffffff);
+}
+
+static inline u32 cnuas_deth_get_qkey(const struct cnuas_deth *d)
+{
+	return be32_to_cpu(d->qkey);
+}
+
+static inline u32 cnuas_deth_get_src_qp(const struct cnuas_deth *d)
+{
+	return be32_to_cpu(d->src_qp) & 0x00ffffff;
+}
+
+/* Well-known UD QPN used by attach_mcast subscribers (IBA C9-44).
+ * Frames targeted at this dqpn are dispatched by matching the
+ * frame's L2/L3 destination against the per-device mcast table.
+ */
+#define CNUAS_UD_MCAST_DQPN	0x00ffffffu
+
 /* Field-accessor helpers.  Inline so the BTH header lives in the
  * skb data area and we can poke fields without an extra copy.
  */
@@ -343,6 +388,12 @@ static inline bool cnuas_op_is_atomic_req(u8 op)
 {
 	return op == CNUAS_OP_RC_CMP_AND_SWAP ||
 	       op == CNUAS_OP_RC_FETCH_AND_ADD;
+}
+
+static inline bool cnuas_op_is_ud_send(u8 op)
+{
+	return op == CNUAS_OP_UD_SEND_ONLY ||
+	       op == CNUAS_OP_UD_SEND_ONLY_IMM;
 }
 
 static inline bool cnuas_op_carries_payload(u8 op)
