@@ -75,6 +75,30 @@ struct cnuas_dev {
 	 * `cat /sys/kernel/debug/...` or kgdb.
 	 */
 	atomic64_t icrc_drops;
+
+	/* Multicast attach table (cnuasnic-ud-mcast).  Each entry binds
+	 * one UD QP to one IB multicast GID (mgid).  RX path walks
+	 * this list when it sees a frame addressed to the well-known
+	 * UD-mcast QPN (0xffffff) with a multicast destination MAC,
+	 * fans out a delivery to every QP whose mgid resolves to
+	 * that MAC.  Walks under rcu_read_lock; mutations hold
+	 * mcast_lock.
+	 */
+	spinlock_t mcast_lock;
+	struct list_head mcast_list;
+};
+
+/*
+ * One (QP, multicast-GID) binding.  Created by attach_mcast,
+ * destroyed by detach_mcast (or by destroy_qp, which sweeps any
+ * leftover bindings to avoid a stale-QP UAF in the RX fan-out).
+ */
+struct cnuas_mcast {
+	struct list_head node;	/* dev->mcast_list */
+	struct rcu_head rcu;
+	u32 qp_num;
+	union ib_gid mgid;
+	u8 dmac[ETH_ALEN];	/* resolved from mgid for fast RX match */
 };
 
 struct cnuas_ucontext {
@@ -109,8 +133,8 @@ struct cnuas_cqe {
 	u32 byte_len;
 	u32 status;
 	u32 opcode;
-	u32 flags;
-	u32 reserved;
+	u32 wc_flags;	/* IB_WC_* flags (eg IB_WC_GRH on UD recv)   */
+	u32 src_qp;	/* UD recv: peer's QPN from DETH; else 0      */
 };
 
 struct cnuas_cq {
@@ -349,6 +373,14 @@ struct cnuas_qp {
 	struct hlist_node hash_node;
 
 	enum ib_qp_type qp_type;
+
+	/* UD Q_Key (cnuasnic-ud-mcast).  Latched at modify_qp(RTR) from
+	 * attr->qkey; carried in DETH on every UD frame and matched
+	 * against the receiver's qp->qkey on RX (mismatch -> silent
+	 * drop, per IBA C9-50).  Only meaningful for IB_QPT_UD; RC
+	 * leaves this 0.
+	 */
+	u32 qkey;
 
 	/* If non-NULL, this QP draws inbound SEND buffers from a
 	 * shared receive queue instead of its own recv_ring.  IBA
