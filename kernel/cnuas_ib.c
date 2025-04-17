@@ -9,6 +9,7 @@
 #include <linux/notifier.h>
 #include <linux/scatterlist.h>
 #include <linux/crc32.h>
+#include <linux/unaligned.h>
 #include <net/ip.h>
 #include <rdma/ib_verbs.h>
 #include <rdma/ib_user_verbs.h>
@@ -20,6 +21,9 @@
 #include "cnuas_proto.h"
 
 static struct cnuas_dev *cnuas_dev_instance;
+
+/* Forward declarations needed by callers earlier in the file. */
+static void cnuas_mcast_sweep_qp(struct cnuas_qp *qp);
 
 /* RCU-friendly accessor used by the RX notifier path. */
 static inline struct cnuas_dev *cnuas_dev_get(void)
@@ -266,6 +270,15 @@ static int cnuas_query_device(struct ib_device *ibdev,
 	attr->max_srq = CNUAS_MAX_QP;
 	attr->max_srq_wr = CNUAS_MAX_QP_WR;
 	attr->max_srq_sge = CNUAS_MAX_SGE;
+	/* UD multicast (cnuasnic-ud-mcast).  No hard cap on attached QPs
+	 * per group; the per-dev mcast_list is just a linked-list,
+	 * walked under RCU on the RX fan-out.  Cap the group count
+	 * generously -- libibverbs uses these only for sanity bounds.
+	 */
+	attr->max_mcast_grp = 256;
+	attr->max_mcast_qp_attach = CNUAS_MAX_QP;
+	attr->max_total_mcast_qp_attach =
+		attr->max_mcast_grp * attr->max_mcast_qp_attach;
 
 	return 0;
 }
@@ -360,29 +373,17 @@ static int cnuas_dealloc_pd(struct ib_pd *ibpd, struct ib_udata *udata)
 	return 0;
 }
 
-static void cnuas_cq_add_entry(struct cnuas_cq *cq, u32 qp_num,
-				u64 wr_id, u32 byte_len,
-				enum ib_wc_status status,
-				enum ib_wc_opcode opcode)
+static void cnuas_cq_add_entry_full(struct cnuas_cq *cq, u32 qp_num,
+				     u64 wr_id, u32 byte_len,
+				     enum ib_wc_status status,
+				     enum ib_wc_opcode opcode,
+				     u32 wc_flags, u32 src_qp)
 {
 	struct cnuas_cqe *entry;
 	unsigned long flags;
 
 	spin_lock_irqsave(&cq->lock, flags);
 
-	/*
-	 * Drop on overflow rather than wrap and corrupt the unread
-	 * region.  Real HCAs surface this as a CQ-overrun async
-	 * event; we just emit a rate-limited warning and increment
-	 * a counter so perftest doesn't see stale CQEs and run
-	 * away (which manifests as in_flight_wrs growing past the
-	 * consumer's tx_depth -- post_send then hits ENOMEM at
-	 * unexpected scnt values).
-	 *
-	 * Consumers that don't poll fast enough are responsible for
-	 * sizing the CQ correctly (cqe arg to ibv_create_cq) or for
-	 * using a completion channel.
-	 */
 	if (cq->tail - cq->head >= cq->num_entries) {
 		cq->overruns++;
 		spin_unlock_irqrestore(&cq->lock, flags);
@@ -399,9 +400,26 @@ static void cnuas_cq_add_entry(struct cnuas_cq *cq, u32 qp_num,
 	entry->byte_len = byte_len;
 	entry->status = status;
 	entry->opcode = opcode;
+	entry->wc_flags = wc_flags;
+	entry->src_qp = src_qp;
 	cq->tail++;
 
 	spin_unlock_irqrestore(&cq->lock, flags);
+}
+
+static void cnuas_cq_add_entry(struct cnuas_cq *cq, u32 qp_num,
+				u64 wr_id, u32 byte_len,
+				enum ib_wc_status status,
+				enum ib_wc_opcode opcode)
+{
+	/*
+	 * RC/UC path: src_qp == 0 in the CQE means "use local qp_num"
+	 * at poll-time (the peer's QPN is fixed for the connection
+	 * lifetime, so reporting our own qp_num as src_qp matches
+	 * what most consumers expect for these transports).
+	 */
+	cnuas_cq_add_entry_full(cq, qp_num, wr_id, byte_len, status,
+				 opcode, 0, 0);
 }
 
 static int cnuas_create_cq(struct ib_cq *ibcq,
@@ -475,13 +493,18 @@ static int cnuas_poll_cq(struct ib_cq *ibcq, int num_entries,
 		wc[polled].status = entry->status;
 		wc[polled].opcode = entry->opcode;
 		wc[polled].byte_len = entry->byte_len;
-		wc[polled].src_qp = entry->qp_num;
+		/* UD recv puts the peer's QPN in entry->src_qp; other
+		 * paths leave it zero and we fall back to the local
+		 * qp_num (matches the previous behaviour).
+		 */
+		wc[polled].src_qp = entry->src_qp ?
+				    entry->src_qp : entry->qp_num;
 		wc[polled].pkey_index = 0;
 		wc[polled].slid = 0;
 		wc[polled].sl = 0;
 		wc[polled].dlid_path_bits = 0;
 		wc[polled].port_num = 1;
-		wc[polled].wc_flags = 0;
+		wc[polled].wc_flags = entry->wc_flags;
 
 		/*
 		 * uverbs's copy_wc_to_user() dereferences wc->qp->qp_num
@@ -541,6 +564,14 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 	qp->recv_cq = to_cnuas_cq(attr->recv_cq);
 	qp->qp_type = attr->qp_type;
 	qp->state = CNUAS_QP_STATE_RESET;
+	/* UD QPs don't carry a connection-wide AH; modify_qp doesn't
+	 * set IB_QP_AV, so qp->is_roce would otherwise stay false and
+	 * the post_send guard rejects every WR.  We only support
+	 * RoCEv2 transport here, so latch is_roce=true unconditionally
+	 * for UD; RC will still toggle it via modify_qp(RTR).
+	 */
+	if (attr->qp_type == IB_QPT_UD)
+		qp->is_roce = true;
 
 	spin_lock_init(&qp->sq_lock);
 	spin_lock_init(&qp->rq_lock);
@@ -694,6 +725,8 @@ static int cnuas_modify_qp(struct ib_qp *ibqp,
 			}
 			if (attr_mask & IB_QP_MIN_RNR_TIMER)
 				qp->min_rnr_timer = attr->min_rnr_timer;
+			if (attr_mask & IB_QP_QKEY)
+				qp->qkey = attr->qkey;
 			break;
 		case IB_QPS_RTS:
 			qp->state = CNUAS_QP_STATE_RTS;
@@ -721,6 +754,14 @@ static int cnuas_modify_qp(struct ib_qp *ibqp,
 		}
 	}
 
+	/* QKEY is settable in INIT/RTR/RTS state transitions (IBA
+	 * 11.2.4 Table 64).  Handle it independent of state so any
+	 * of the three modify_qp calls that carry IB_QP_QKEY land
+	 * the value on qp->qkey for UD post_send / RX validation.
+	 */
+	if (attr_mask & IB_QP_QKEY)
+		qp->qkey = attr->qkey;
+
 	return 0;
 }
 
@@ -737,6 +778,12 @@ static int cnuas_destroy_qp(struct ib_qp *ibqp, struct ib_udata *udata)
 	 * tearing down the recv ring.
 	 */
 	synchronize_rcu();
+
+	/* cnuasnic-ud-mcast: drop any (qp, mgid) bindings before freeing
+	 * the QP so a late RX fan-out can't follow a stale qp_num
+	 * back into a freed slot.
+	 */
+	cnuas_mcast_sweep_qp(qp);
 
 	/* H3: flush unacked WRs and shut down the retry timer.
 	 * timer_shutdown_sync ensures no further callbacks can fire
@@ -1871,6 +1918,185 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 		for (i = 0; i < wr->num_sge; i++)
 			payload_len += wr->sg_list[i].length;
 
+		/* ---- UD send -------------------------------------- *
+		 *
+		 * UD frames are always single-packet (IBA C9-42: no
+		 * fragmentation, payload <= path_mtu).  No reliability
+		 * (no PSN tracking, no ACK, no unacked-list), no
+		 * connection (destination MAC/IP/QPN come from the
+		 * per-WR ud_wr.ah + ud_wr.remote_qpn instead of from
+		 * qp->dest_*).  Wire layout:
+		 *
+		 *   [eth][ipv4][udp][bth][deth][payload][icrc]
+		 */
+		if (qp->qp_type == IB_QPT_UD) {
+			const struct ib_ud_wr *uwr = ud_wr(wr);
+			struct cnuas_ah *ah;
+			struct sk_buff *skb;
+			struct ethhdr *eth;
+			struct iphdr *iph;
+			struct udphdr *udph;
+			struct cnuas_bth *bth;
+			struct cnuas_deth *deth;
+			u8 *payload, *icrc;
+			__be32 src_ip;
+			u32 frame_len;
+			bool consumer_signaled = qp->sq_sig_all ||
+						 (wr->send_flags &
+						  IB_SEND_SIGNALED);
+
+			if (!uwr->ah) {
+				ret = -EINVAL;
+				*bad_wr = wr;
+				break;
+			}
+			ah = to_cnuas_ah(uwr->ah);
+			if (ah->ah_type != RDMA_AH_ATTR_TYPE_ROCE) {
+				ret = -EOPNOTSUPP;
+				*bad_wr = wr;
+				break;
+			}
+			if (payload_len > qp->path_mtu_bytes) {
+				ret = -EMSGSIZE;
+				*bad_wr = wr;
+				break;
+			}
+
+			src_ip = cnuas_select_src_ip(netdev);
+			if (!src_ip) {
+				ret = -EADDRNOTAVAIL;
+				*bad_wr = wr;
+				break;
+			}
+
+			frame_len = ETH_HLEN + sizeof(*iph) +
+				    sizeof(*udph) + CNUAS_BTH_LEN +
+				    CNUAS_DETH_LEN + payload_len +
+				    CNUAS_ICRC_LEN;
+			skb = netdev_alloc_skb(netdev,
+					       frame_len + NET_IP_ALIGN);
+			if (!skb) {
+				ret = -ENOMEM;
+				*bad_wr = wr;
+				break;
+			}
+			skb_reserve(skb, NET_IP_ALIGN);
+			skb->dev = netdev;
+			skb->protocol = htons(ETH_P_IP);
+
+			eth = skb_put(skb, ETH_HLEN);
+			memcpy(eth->h_dest, ah->dmac, ETH_ALEN);
+			memcpy(eth->h_source, netdev->dev_addr, ETH_ALEN);
+			eth->h_proto = htons(ETH_P_IP);
+
+			iph = skb_put(skb, sizeof(*iph));
+			memset(iph, 0, sizeof(*iph));
+			iph->version = 4;
+			iph->ihl = 5;
+			iph->tos = ah->traffic_class;
+			iph->tot_len = htons(sizeof(*iph) + sizeof(*udph) +
+					     CNUAS_BTH_LEN +
+					     CNUAS_DETH_LEN + payload_len +
+					     CNUAS_ICRC_LEN);
+			iph->frag_off = htons(IP_DF);
+			iph->ttl = ah->hop_limit ?: 64;
+			iph->protocol = IPPROTO_UDP;
+			iph->saddr = src_ip;
+			iph->daddr = ah->dest_ip;
+			iph->check = ip_fast_csum((u8 *)iph, iph->ihl);
+
+			udph = skb_put(skb, sizeof(*udph));
+			udph->source = htons(cnuas_udp_src_port(
+				qp->qp_num, uwr->remote_qpn));
+			udph->dest = htons(CNUAS_ROCE_UDP_DPORT);
+			udph->len = htons(sizeof(*udph) + CNUAS_BTH_LEN +
+					  CNUAS_DETH_LEN + payload_len +
+					  CNUAS_ICRC_LEN);
+			udph->check = 0;
+
+			bth = skb_put(skb, CNUAS_BTH_LEN);
+			cnuas_bth_init(bth);
+			bth->opcode = only_op;
+			cnuas_bth_set_dqpn(bth, uwr->remote_qpn);
+			cnuas_bth_set_psn(bth, qp->next_psn);
+			/* AckReq is meaningless on UD (no ACKs). */
+
+			deth = skb_put(skb, CNUAS_DETH_LEN);
+			cnuas_deth_set(deth, uwr->remote_qkey, qp->qp_num);
+
+			if (payload_len) {
+				u32 cursor = 0;
+
+				payload = skb_put(skb, payload_len);
+				for (i = 0; i < wr->num_sge; i++) {
+					const struct ib_sge *sge =
+						&wr->sg_list[i];
+					struct cnuas_mr *mr;
+					struct scatterlist *sgl;
+					unsigned int sgl_nents;
+					size_t mr_off;
+					int copied;
+
+					mr = cnuas_mr_lookup_by_lkey(qp,
+								      sge->lkey);
+					if (!mr || !mr->umem) {
+						kfree_skb(skb);
+						ret = -EINVAL;
+						*bad_wr = wr;
+						goto out_unlock;
+					}
+					if (sge->addr < mr->iova ||
+					    sge->addr + sge->length >
+					    mr->iova + mr->length) {
+						kfree_skb(skb);
+						ret = -EINVAL;
+						*bad_wr = wr;
+						goto out_unlock;
+					}
+					mr_off = sge->addr - mr->iova;
+					sgl = mr->umem->sgt_append.sgt.sgl;
+					sgl_nents = mr->umem->sgt_append.sgt
+						    .orig_nents;
+					copied = sg_pcopy_to_buffer(
+						sgl, sgl_nents,
+						payload + cursor,
+						sge->length, mr_off);
+					if (copied != sge->length) {
+						kfree_skb(skb);
+						ret = -EIO;
+						*bad_wr = wr;
+						goto out_unlock;
+					}
+					cursor += sge->length;
+				}
+			}
+
+			icrc = skb_put(skb, CNUAS_ICRC_LEN);
+			memset(icrc, 0, CNUAS_ICRC_LEN);
+			cnuas_finalize_icrc(skb);
+
+			/* UD has no reliability layer: post a SEND
+			 * completion immediately if the consumer asked
+			 * for one.  Real HCAs do the same -- there's no
+			 * ACK to wait for.
+			 */
+			if (consumer_signaled)
+				cnuas_cq_add_entry(qp->send_cq, qp->qp_num,
+						    wr->wr_id, payload_len,
+						    IB_WC_SUCCESS,
+						    IB_WC_SEND);
+
+			ret = dev_queue_xmit(skb);
+			if (ret < 0) {
+				*bad_wr = wr;
+				break;
+			}
+			ret = 0;
+			qp->next_psn = (qp->next_psn + 1) & 0xffffff;
+			wr = wr->next;
+			continue;
+		}
+
 		/* READ_REQ is always a single packet (the response
 		 * stream is what gets fragmented, by the responder).
 		 * Same for any future atomic opcodes.  The SEND and
@@ -2166,6 +2392,7 @@ fragloop_out:
 		wr = wr->next;
 	}
 
+out_unlock:
 	spin_unlock_irqrestore(&qp->sq_lock, flags);
 	return ret;
 }
@@ -3321,6 +3548,325 @@ static void cnuas_rx_handle_atomic_ack(struct cnuas_qp *qp,
 	cnuas_qp_absorb_ack(qp, req_psn, syndrome);
 }
 
+/*
+ * cnuasnic-ud-mcast: synthesize a 40-byte IBA Global Routing Header
+ * into the first 40 bytes of the recv WQE so consumers (perftest
+ * ud_pingpong, libibverbs samples) that expect IB_QPT_UD recv
+ * buffers to be prefixed with a GRH see one.  In real RoCEv2 the
+ * GRH is implicit (carried by the IPv4 header in the wire frame),
+ * but the verbs API still requires the 40-byte slot in the user
+ * buffer + IB_WC_GRH wc_flags.
+ *
+ * Layout per IBA §8.3 (IPv6 pseudo-header):
+ *   bytes  0..3   : version(4) | tclass(8) | flow_label(20)
+ *   bytes  4..7   : payload_len(16) | next_header(8) | hop_limit(8)
+ *   bytes  8..23  : SGID (16) -- ::ffff:src_ipv4 for RoCEv2-v2
+ *   bytes 24..39  : DGID (16) -- ::ffff:dst_ipv4
+ */
+static void cnuas_synth_grh(u8 *grh, __be32 src_ip, __be32 dst_ip,
+			     u8 tos, u8 ttl, u16 payload_len)
+{
+	memset(grh, 0, 40);
+	/* version=6, tclass=tos, flow=0 */
+	grh[0] = (6u << 4) | ((tos >> 4) & 0xf);
+	grh[1] = (tos & 0xf) << 4;
+	grh[2] = 0;
+	grh[3] = 0;
+	put_unaligned_be16(payload_len, &grh[4]);
+	grh[6] = IPPROTO_UDP;
+	grh[7] = ttl ? ttl : 64;
+	/* SGID = ::ffff:src_ip */
+	grh[18] = 0xff;
+	grh[19] = 0xff;
+	memcpy(&grh[20], &src_ip, 4);
+	/* DGID = ::ffff:dst_ip */
+	grh[34] = 0xff;
+	grh[35] = 0xff;
+	memcpy(&grh[36], &dst_ip, 4);
+}
+
+/*
+ * Resolve an IB multicast GID (mgid) to the matching destination
+ * MAC per IBA/RoCEv2 mapping (RFC 4391 + RoCEv2 annex):
+ *
+ *   IPv6 mcast group ff0e:0000:0000:0000:0000:0000:xxxx:yyyy
+ *     -> MAC 33:33:xx:xx:yy:yy
+ *   IPv4-mapped IPv6 mcast ff0e::ffff:a.b.c.d (a in 224..239)
+ *     -> MAC 01:00:5e:(b&0x7f):c:d
+ *
+ * We accept both forms because libibverbs / rdma-core consumers
+ * use either depending on the address family they joined with.
+ */
+static void cnuas_mgid_to_mac(const union ib_gid *mgid, u8 *mac)
+{
+	const u8 *raw = mgid->raw;
+
+	/* IPv4-mapped multicast: ::ffff:a.b.c.d with a in 224..239. */
+	if (raw[10] == 0xff && raw[11] == 0xff &&
+	    (raw[12] & 0xf0) == 0xe0) {
+		mac[0] = 0x01;
+		mac[1] = 0x00;
+		mac[2] = 0x5e;
+		mac[3] = raw[13] & 0x7f;
+		mac[4] = raw[14];
+		mac[5] = raw[15];
+		return;
+	}
+	/* IPv6 multicast mapping (RFC 2464 §7). */
+	mac[0] = 0x33;
+	mac[1] = 0x33;
+	mac[2] = raw[12];
+	mac[3] = raw[13];
+	mac[4] = raw[14];
+	mac[5] = raw[15];
+}
+
+/*
+ * UD RX path.  Handles a single inbound UD_SEND_ONLY[_IMM] frame
+ * by looking up the destination QP (or fanning out via the mcast
+ * attach list), validating Q_Key, prepending a synthesized GRH to
+ * the consumer's recv buffer, and emitting an IB_WC_RECV
+ * completion that carries the peer's QPN (DETH.src_qp) and
+ * IB_WC_GRH.
+ *
+ * Called from cnuas_rocev2_rx after ICRC validation; caller holds
+ * rcu_read_lock for the QP hash walk.  We do our own RCU walk for
+ * the mcast fan-out list because it's keyed by mgid->mac rather
+ * than by qp_num.
+ */
+static void cnuas_rx_deliver_ud(struct cnuas_qp *qp,
+				 const u8 *payload, size_t payload_len,
+				 u32 src_qp_num, __be32 src_ip,
+				 __be32 dst_ip, u8 tos, u8 ttl,
+				 bool wants_imm)
+{
+	struct cnuas_recv_pop pop;
+	struct scatterlist *sgl;
+	unsigned int sgl_nents;
+	unsigned long lflags;
+	u8 grh[40];
+	int ret;
+
+	if (!cnuas_qp_recv_peek(qp, &pop, &lflags))
+		return;	/* UD has no RNR; just drop. */
+
+	/* UD recv buffer must hold 40-byte GRH + payload. */
+	if (pop.slot.length < 40 + payload_len) {
+		cnuas_qp_recv_bail(qp, &pop, lflags);
+		return;
+	}
+
+	cnuas_synth_grh(grh, src_ip, dst_ip, tos, ttl,
+			 (u16)payload_len);
+
+	sgl = pop.slot.umem->sgt_append.sgt.sgl;
+	sgl_nents = pop.slot.umem->sgt_append.sgt.orig_nents;
+	ret = sg_pcopy_from_buffer(sgl, sgl_nents, grh, 40,
+				   pop.slot.mr_offset);
+	if (ret != 40) {
+		cnuas_qp_recv_bail(qp, &pop, lflags);
+		return;
+	}
+	if (payload_len) {
+		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
+					   (void *)payload, payload_len,
+					   pop.slot.mr_offset + 40);
+		if (ret != payload_len) {
+			cnuas_qp_recv_bail(qp, &pop, lflags);
+			return;
+		}
+	}
+
+	cnuas_cq_add_entry_full(qp->recv_cq, qp->qp_num,
+				 pop.slot.wr_id, (u32)payload_len,
+				 IB_WC_SUCCESS,
+				 wants_imm ? IB_WC_RECV_RDMA_WITH_IMM
+					   : IB_WC_RECV,
+				 IB_WC_GRH, src_qp_num);
+	cnuas_qp_recv_commit(qp, &pop, lflags);
+}
+
+static void cnuas_rx_handle_ud(struct cnuas_dev *dev,
+				const struct sk_buff *skb,
+				const struct cnuas_bth *bth,
+				const u8 *payload, size_t payload_len)
+{
+	const struct ethhdr *eth;
+	const struct iphdr *iph;
+	const struct cnuas_deth *deth;
+	u32 dqpn, src_qp, qkey;
+	bool wants_imm = (bth->opcode == CNUAS_OP_UD_SEND_ONLY_IMM);
+	size_t deth_off;
+
+	if (payload_len < CNUAS_DETH_LEN)
+		return;
+	deth_off = 0;
+	deth = (const struct cnuas_deth *)payload;
+	payload += CNUAS_DETH_LEN;
+	payload_len -= CNUAS_DETH_LEN;
+
+	dqpn = cnuas_bth_get_dqpn(bth);
+	src_qp = cnuas_deth_get_src_qp(deth);
+	qkey = cnuas_deth_get_qkey(deth);
+
+	eth = (const struct ethhdr *)skb->data;
+	iph = (const struct iphdr *)(skb->data + ETH_HLEN);
+
+	(void)deth_off;
+
+	/* Multicast fan-out: dqpn == 0xffffff and the eth dst MAC is
+	 * a group MAC; walk dev->mcast_list under RCU and deliver to
+	 * every QP whose stored dmac matches.  Unicast UD takes the
+	 * else branch and goes through the per-QP hash.
+	 */
+	if (dqpn == CNUAS_UD_MCAST_DQPN && (eth->h_dest[0] & 1)) {
+		struct cnuas_mcast *m;
+
+		rcu_read_lock();
+		list_for_each_entry_rcu(m, &dev->mcast_list, node) {
+			struct cnuas_qp *cur;
+			struct hlist_head *bucket;
+
+			if (memcmp(m->dmac, eth->h_dest, ETH_ALEN) != 0)
+				continue;
+
+			bucket = &dev->qp_hash[m->qp_num &
+					       CNUAS_QP_HASH_MASK];
+			hlist_for_each_entry_rcu(cur, bucket, hash_node) {
+				if (cur->qp_num != m->qp_num)
+					continue;
+				if (cur->qp_type != IB_QPT_UD)
+					break;
+				if (cur->state != CNUAS_QP_STATE_RTR &&
+				    cur->state != CNUAS_QP_STATE_RTS)
+					break;
+				if (cur->qkey && qkey != cur->qkey)
+					break;
+				cnuas_rx_deliver_ud(cur, payload,
+						     payload_len, src_qp,
+						     iph->saddr, iph->daddr,
+						     iph->tos, iph->ttl,
+						     wants_imm);
+				break;
+			}
+		}
+		rcu_read_unlock();
+		return;
+	}
+
+	/* Unicast UD: walk the standard qp hash. */
+	rcu_read_lock();
+	{
+		struct cnuas_qp *cur;
+		struct hlist_head *bucket =
+			&dev->qp_hash[dqpn & CNUAS_QP_HASH_MASK];
+
+		hlist_for_each_entry_rcu(cur, bucket, hash_node) {
+			if (cur->qp_num != dqpn)
+				continue;
+			if (cur->qp_type != IB_QPT_UD)
+				break;
+			if (cur->state != CNUAS_QP_STATE_RTR &&
+			    cur->state != CNUAS_QP_STATE_RTS)
+				break;
+			if (cur->qkey && qkey != cur->qkey)
+				break;
+			cnuas_rx_deliver_ud(cur, payload, payload_len,
+					     src_qp, iph->saddr, iph->daddr,
+					     iph->tos, iph->ttl, wants_imm);
+			break;
+		}
+	}
+	rcu_read_unlock();
+}
+
+/*
+ * UD multicast verbs.  attach_mcast adds a (qp, mgid) binding to
+ * the per-device mcast_list; detach_mcast removes a matching
+ * entry.  destroy_qp sweeps any stale bindings to keep RX fan-out
+ * from dereferencing a freed QP.
+ */
+static int cnuas_attach_mcast(struct ib_qp *ibqp, union ib_gid *gid,
+			       u16 lid)
+{
+	struct cnuas_qp *qp = to_cnuas_qp(ibqp);
+	struct cnuas_dev *dev = qp->dev;
+	struct cnuas_mcast *m;
+	unsigned long flags;
+
+	(void)lid;	/* RoCEv2 has no LID-routed mcast. */
+
+	if (qp->qp_type != IB_QPT_UD)
+		return -EINVAL;
+
+	m = kzalloc(sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return -ENOMEM;
+	m->qp_num = qp->qp_num;
+	m->mgid = *gid;
+	cnuas_mgid_to_mac(gid, m->dmac);
+
+	spin_lock_irqsave(&dev->mcast_lock, flags);
+	list_add_rcu(&m->node, &dev->mcast_list);
+	spin_unlock_irqrestore(&dev->mcast_lock, flags);
+	return 0;
+}
+
+static int cnuas_detach_mcast(struct ib_qp *ibqp, union ib_gid *gid,
+			       u16 lid)
+{
+	struct cnuas_qp *qp = to_cnuas_qp(ibqp);
+	struct cnuas_dev *dev = qp->dev;
+	struct cnuas_mcast *m, *found = NULL;
+	unsigned long flags;
+
+	(void)lid;
+	if (qp->qp_type != IB_QPT_UD)
+		return -EINVAL;
+
+	spin_lock_irqsave(&dev->mcast_lock, flags);
+	list_for_each_entry(m, &dev->mcast_list, node) {
+		if (m->qp_num != qp->qp_num)
+			continue;
+		if (memcmp(&m->mgid, gid, sizeof(*gid)) != 0)
+			continue;
+		list_del_rcu(&m->node);
+		found = m;
+		break;
+	}
+	spin_unlock_irqrestore(&dev->mcast_lock, flags);
+
+	if (!found)
+		return -ENOENT;
+	kfree_rcu(found, rcu);
+	return 0;
+}
+
+/* Sweep any (qp, *) bindings on destroy_qp so a late RX fan-out
+ * can't follow m->qp_num back into a freed QP.
+ */
+static void cnuas_mcast_sweep_qp(struct cnuas_qp *qp)
+{
+	struct cnuas_dev *dev = qp->dev;
+	struct cnuas_mcast *m, *n;
+	unsigned long flags;
+	LIST_HEAD(victims);
+
+	spin_lock_irqsave(&dev->mcast_lock, flags);
+	list_for_each_entry_safe(m, n, &dev->mcast_list, node) {
+		if (m->qp_num == qp->qp_num) {
+			list_del_rcu(&m->node);
+			list_add(&m->node, &victims);
+		}
+	}
+	spin_unlock_irqrestore(&dev->mcast_lock, flags);
+
+	list_for_each_entry_safe(m, n, &victims, node) {
+		list_del(&m->node);
+		kfree_rcu(m, rcu);
+	}
+}
+
 static int cnuas_rocev2_rx(struct notifier_block *nb,
 			    unsigned long val, void *p)
 {
@@ -3405,6 +3951,19 @@ static int cnuas_rocev2_rx(struct notifier_block *nb,
 		pr_warn_ratelimited("cnuas_ib: ICRC mismatch dropping frame op=0x%x psn=0x%x\n",
 				    opcode, psn);
 		goto drop;
+	}
+
+	/* UD has its own dispatcher that does QP lookup AND optional
+	 * multicast fan-out internally (the well-known mcast dqpn
+	 * 0xffffff matches no real QP -- we resolve via the per-dev
+	 * mcast_list instead).  Branch off before the unicast QP
+	 * lookup below.
+	 */
+	if (cnuas_op_is_ud_send(opcode)) {
+		cnuas_rx_handle_ud(dev, skb, bth, payload, payload_len);
+		dev_kfree_skb_any(skb);
+		ev->consumed = 1;
+		return NOTIFY_STOP;
 	}
 
 	rcu_read_lock();
@@ -3561,6 +4120,7 @@ static const struct ib_device_ops cnuas_ib_ops = {
 	.dealloc_pd = cnuas_dealloc_pd,
 
 	.create_ah = cnuas_create_ah,
+	.create_user_ah = cnuas_create_ah,
 	.destroy_ah = cnuas_destroy_ah,
 
 	.create_qp = cnuas_create_qp,
@@ -3583,6 +4143,9 @@ static const struct ib_device_ops cnuas_ib_ops = {
 	.query_srq = cnuas_query_srq,
 	.destroy_srq = cnuas_destroy_srq,
 	.post_srq_recv = cnuas_post_srq_recv,
+
+	.attach_mcast = cnuas_attach_mcast,
+	.detach_mcast = cnuas_detach_mcast,
 
 	INIT_RDMA_OBJ_SIZE(ib_ucontext, cnuas_ucontext, ibucontext),
 	INIT_RDMA_OBJ_SIZE(ib_pd, cnuas_pd, ibpd),
@@ -3615,6 +4178,8 @@ static int __init cnuas_ib_init(void)
 	xa_init_flags(&dev->mr_xa, XA_FLAGS_ALLOC1);
 	spin_lock_init(&dev->cq_lock);
 	atomic64_set(&dev->icrc_drops, 0);
+	spin_lock_init(&dev->mcast_lock);
+	INIT_LIST_HEAD(&dev->mcast_list);
 
 	dev->ibdev.node_type = RDMA_NODE_IB_CA;
 	dev->ibdev.phys_port_cnt = 1;
@@ -3639,7 +4204,11 @@ static int __init cnuas_ib_init(void)
 		BIT_ULL(IB_USER_VERBS_CMD_MODIFY_SRQ) |
 		BIT_ULL(IB_USER_VERBS_CMD_QUERY_SRQ) |
 		BIT_ULL(IB_USER_VERBS_CMD_DESTROY_SRQ) |
-		BIT_ULL(IB_USER_VERBS_CMD_POST_SRQ_RECV);
+		BIT_ULL(IB_USER_VERBS_CMD_POST_SRQ_RECV) |
+		BIT_ULL(IB_USER_VERBS_CMD_ATTACH_MCAST) |
+		BIT_ULL(IB_USER_VERBS_CMD_DETACH_MCAST) |
+		BIT_ULL(IB_USER_VERBS_CMD_CREATE_AH) |
+		BIT_ULL(IB_USER_VERBS_CMD_DESTROY_AH);
 
 	ib_set_device_ops(&dev->ibdev, &cnuas_ib_ops);
 
