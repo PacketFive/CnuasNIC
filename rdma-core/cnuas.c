@@ -233,6 +233,47 @@ static int cnuas_post_srq_recv(struct ibv_srq *srq, struct ibv_recv_wr *wr,
 	return ibv_cmd_post_srq_recv(srq, wr, bad_wr);
 }
 
+/* ---- AH (cnuasnic-ud-mcast) ----------------------------------------- */
+
+static struct ibv_ah *cnuas_create_ah(struct ibv_pd *pd,
+				       struct ibv_ah_attr *attr)
+{
+	struct ibv_ah *ah;
+	struct ib_uverbs_create_ah_resp resp;
+
+	ah = calloc(1, sizeof(*ah));
+	if (!ah)
+		return NULL;
+
+	memset(&resp, 0, sizeof(resp));
+	if (ibv_cmd_create_ah(pd, ah, attr, &resp, sizeof(resp))) {
+		free(ah);
+		return NULL;
+	}
+	return ah;
+}
+
+static int cnuas_destroy_ah(struct ibv_ah *ah)
+{
+	int rv = ibv_cmd_destroy_ah(ah);
+
+	if (!rv)
+		free(ah);
+	return rv;
+}
+
+static int cnuas_attach_mcast(struct ibv_qp *qp, const union ibv_gid *gid,
+			       uint16_t lid)
+{
+	return ibv_cmd_attach_mcast(qp, gid, lid);
+}
+
+static int cnuas_detach_mcast(struct ibv_qp *qp, const union ibv_gid *gid,
+			       uint16_t lid)
+{
+	return ibv_cmd_detach_mcast(qp, gid, lid);
+}
+
 static const struct verbs_context_ops cnuas_ctx_ops = {
 	.query_device_ex = cnuas_query_device,
 	.query_port = cnuas_query_port,
@@ -254,6 +295,10 @@ static const struct verbs_context_ops cnuas_ctx_ops = {
 	.query_srq = cnuas_query_srq,
 	.destroy_srq = cnuas_destroy_srq,
 	.post_srq_recv = cnuas_post_srq_recv,
+	.create_ah = cnuas_create_ah,
+	.destroy_ah = cnuas_destroy_ah,
+	.attach_mcast = cnuas_attach_mcast,
+	.detach_mcast = cnuas_detach_mcast,
 	.free_context = cnuas_free_context,
 };
 
