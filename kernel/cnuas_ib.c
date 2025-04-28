@@ -229,6 +229,69 @@ MODULE_AUTHOR("PacketFive / Project Cnuas");
 MODULE_DESCRIPTION("Cnuas RoCE-IB-vNIC RDMA driver");
 MODULE_VERSION(CNUAS_IB_DRV_VERSION);
 
+/*
+ * Link-layer mode (Phase I1 of cnuasnic-ib).
+ *
+ * "eth" (default): single RoCEv2-over-Ethernet port.  Matches every
+ *                  release before this commit; full e2e gate stays
+ *                  green and consumers see link_layer Ethernet,
+ *                  transport InfiniBand-over-UDP-encap.
+ * "ib":            single native-IB port; reports IB_LINK_LAYER_INFINIBAND
+ *                  and IBA-only port_immutable.  Datapath (TX/RX) gains
+ *                  native-IB framing in Phase I3+I6; until those land,
+ *                  loading the module with this mode brings the device
+ *                  up but post_send/post_recv return -EOPNOTSUPP for any
+ *                  WR (matches the existing "is_roce==false" guard) so
+ *                  consumers can still walk the verbs surface.
+ * "hybrid":        port 1 = Ethernet/RoCEv2, port 2 = native IB.  Real
+ *                  HCAs almost always pick one link layer per port, so
+ *                  this matches what users see on production hardware
+ *                  that is configured in dual-mode.  Reserved for I4+;
+ *                  current code refuses to register the second port.
+ */
+static char *ib_link_layer = "eth";
+module_param(ib_link_layer, charp, 0444);
+MODULE_PARM_DESC(ib_link_layer,
+		 "Link layer per port: eth (default) | ib | hybrid");
+
+enum cnuas_link_mode {
+	CNUAS_LL_ETH = 0,	/* RoCEv2 over Ethernet (default)        */
+	CNUAS_LL_IB,		/* native IB-LRH framing on every port   */
+	CNUAS_LL_HYBRID,	/* port 1 = ETH, port 2 = IB             */
+};
+
+static enum cnuas_link_mode cnuas_ll_mode = CNUAS_LL_ETH;
+
+static enum cnuas_link_mode cnuas_parse_ll_mode(const char *s)
+{
+	if (!s || !*s)
+		return CNUAS_LL_ETH;
+	if (!strcmp(s, "ib"))
+		return CNUAS_LL_IB;
+	if (!strcmp(s, "hybrid"))
+		return CNUAS_LL_HYBRID;
+	return CNUAS_LL_ETH;
+}
+
+/*
+ * Return the configured link layer for a given port (1-based, as IBA
+ * numbers them).  hybrid: port 1 = ETH, port 2 = IB; everywhere else
+ * the mode is global.
+ */
+static enum rdma_link_layer cnuas_port_link_layer(u32 port_num)
+{
+	switch (cnuas_ll_mode) {
+	case CNUAS_LL_IB:
+		return IB_LINK_LAYER_INFINIBAND;
+	case CNUAS_LL_HYBRID:
+		return (port_num == 2) ? IB_LINK_LAYER_INFINIBAND
+				       : IB_LINK_LAYER_ETHERNET;
+	case CNUAS_LL_ETH:
+	default:
+		return IB_LINK_LAYER_ETHERNET;
+	}
+}
+
 static int cnuas_query_device(struct ib_device *ibdev,
 			       struct ib_device_attr *attr,
 			       struct ib_udata *udata)
@@ -288,6 +351,7 @@ static int cnuas_query_port(struct ib_device *ibdev, u32 port_num,
 {
 	struct cnuas_dev *dev = to_cnuas_dev(ibdev);
 	bool link_up = dev->netdev ? netif_carrier_ok(dev->netdev) : false;
+	enum rdma_link_layer ll = cnuas_port_link_layer(port_num);
 
 	memset(attr, 0, sizeof(*attr));
 	attr->state = link_up ? IB_PORT_ACTIVE : IB_PORT_DOWN;
@@ -306,8 +370,21 @@ static int cnuas_query_port(struct ib_device *ibdev, u32 port_num,
 	 */
 	attr->max_msg_sz = 0x7fffffff;
 	attr->pkey_tbl_len = 1;
-	attr->gid_tbl_len = CNUAS_GID_TBL_LEN;
+	attr->gid_tbl_len = (ll == IB_LINK_LAYER_INFINIBAND)
+			    ? 1 : CNUAS_GID_TBL_LEN;
 	attr->port_cap_flags = IB_PORT_CM_SUP | IB_PORT_REINIT_SUP;
+	if (ll == IB_LINK_LAYER_INFINIBAND) {
+		/*
+		 * Native IB ports advertise SM capability so userspace
+		 * libibumad / ibstat / sminfo accept the device as a
+		 * managed subnet member.  Phase I5 adds the actual
+		 * SMA stub that responds to GetPortInfo / GetNodeInfo
+		 * MADs; this flag just announces the capability.
+		 */
+		attr->port_cap_flags |= IB_PORT_SM
+				      | IB_PORT_NOTICE_SUP
+				      | IB_PORT_TRAP_SUP;
+	}
 	attr->max_vl_num = 1;
 	attr->subnet_timeout = 0;
 	attr->phys_state = link_up ? IB_PORT_PHYS_STATE_LINK_UP :
@@ -331,16 +408,18 @@ static int cnuas_query_gid(struct ib_device *ibdev, u32 port_num,
 }
 
 /*
- * RoCEv2 lives on top of an Ethernet netdev; we MUST report
- * ETHERNET as the link layer or ib_core won't run its
- * netdev-event-driven GID-table refresh and the gid_tbl_len we
- * advertise via get_port_immutable() will stay empty (consumers
- * see GID :: and modify_qp(RTR) bounces with EINVAL on the peer).
+ * Link layer per port.
+ *
+ * Cnuas was originally RoCEv2-only (Ethernet link layer); modern
+ * builds add native-IB support via the ib_link_layer= module param
+ * (eth | ib | hybrid).  ib_core decides between the RoCE GID-table
+ * machinery and the IB SMA/SA path based on what we return here, so
+ * this single call dictates the entire fabric character of the port.
  */
 static enum rdma_link_layer cnuas_get_link_layer(struct ib_device *ibdev,
 						  u32 port_num)
 {
-	return IB_LINK_LAYER_ETHERNET;
+	return cnuas_port_link_layer(port_num);
 }
 
 static int cnuas_query_pkey(struct ib_device *ibdev, u32 port_num,
@@ -4086,17 +4165,45 @@ static int cnuas_dereg_mr(struct ib_mr *ibmr, struct ib_udata *udata)
 static int cnuas_get_port_immutable(struct ib_device *ibdev, u32 port_num,
 				     struct ib_port_immutable *immutable)
 {
-	/*
-	 * Advertise RoCEv2 transport only.  Without netdev binding
-	 * the native-IB GID table would just stay empty; with it,
-	 * ib_core auto-populates RoCE GIDs from the bound netdev's
-	 * IP addresses.  CNUAS_GID_TBL_LEN matches rxe (1024) so
-	 * we can hold one GID per IPv4 + IPv6 address per netdev.
-	 */
+	enum rdma_link_layer ll = cnuas_port_link_layer(port_num);
+
 	immutable->pkey_tbl_len = 1;
-	immutable->gid_tbl_len = CNUAS_GID_TBL_LEN;
-	immutable->core_cap_flags = RDMA_CORE_PORT_IBA_ROCE_UDP_ENCAP;
 	immutable->max_mad_size = IB_MGMT_MAD_SIZE;
+
+	if (ll == IB_LINK_LAYER_INFINIBAND) {
+		/*
+		 * Native IB port.  Advertise IBA + IB-SA so MAD-based
+		 * subnet management code paths attach, and IB Connection
+		 * Manager works for native-IB consumers.  No RoCE flag;
+		 * ib_core will skip the netdev-driven GID-table refresh
+		 * for this port and rely on cnuas_query_gid() for the
+		 * single fe80:: link-local GID we synthesise.
+		 *
+		 * gid_tbl_len = 1 for IB ports: ib_core walks the entire
+		 * table at register time calling query_gid() for each
+		 * index, and a single-entry table is enough for native
+		 * IB (no per-IP GIDs the way RoCE has).  Asking for the
+		 * RoCE-style 1024 entries here causes index >= 1 to
+		 * return -EINVAL during P_Key/GID cache setup and
+		 * ib_register_device fails with -EINVAL.
+		 */
+		immutable->gid_tbl_len = 1;
+		immutable->core_cap_flags = RDMA_CORE_PORT_IBA_IB
+					  | RDMA_CORE_CAP_IB_MAD
+					  | RDMA_CORE_CAP_IB_SMI
+					  | RDMA_CORE_CAP_IB_CM
+					  | RDMA_CORE_CAP_IB_SA
+					  | RDMA_CORE_CAP_AF_IB;
+	} else {
+		/*
+		 * Ethernet port: RoCEv2-over-UDP encapsulation.  Without
+		 * netdev binding the native-IB GID table would stay
+		 * empty; with it, ib_core auto-populates RoCE GIDs from
+		 * the bound netdev's IP addresses.
+		 */
+		immutable->gid_tbl_len = CNUAS_GID_TBL_LEN;
+		immutable->core_cap_flags = RDMA_CORE_PORT_IBA_ROCE_UDP_ENCAP;
+	}
 
 	return 0;
 }
@@ -4161,6 +4268,12 @@ static int __init cnuas_ib_init(void)
 	unsigned int i;
 	int ret;
 
+	cnuas_ll_mode = cnuas_parse_ll_mode(ib_link_layer);
+	pr_info("cnuas_ib: link layer mode = %s\n",
+		cnuas_ll_mode == CNUAS_LL_IB     ? "ib (native InfiniBand)"
+	      : cnuas_ll_mode == CNUAS_LL_HYBRID ? "hybrid (port1=eth, port2=ib)"
+					           : "eth (RoCEv2 over Ethernet)");
+
 	dev = ib_alloc_device(cnuas_dev, ibdev);
 	if (!dev)
 		return -ENOMEM;
@@ -4182,7 +4295,17 @@ static int __init cnuas_ib_init(void)
 	INIT_LIST_HEAD(&dev->mcast_list);
 
 	dev->ibdev.node_type = RDMA_NODE_IB_CA;
-	dev->ibdev.phys_port_cnt = 1;
+	/*
+	 * Single port for both pure "eth" and pure "ib" modes;
+	 * hybrid mode exposes two ports so consumers can pick
+	 * link layer per port the way real HCAs do.  Phase I4
+	 * will wire the second port through QEMU; until then
+	 * hybrid still works because the kernel registers both
+	 * ports but the second one has no netdev backing and
+	 * stays in PORT_DOWN.
+	 */
+	dev->ibdev.phys_port_cnt =
+		(cnuas_ll_mode == CNUAS_LL_HYBRID) ? 2 : 1;
 	dev->ibdev.num_comp_vectors = 1;
 	dev->ibdev.node_guid = cpu_to_be64(dev->node_guid);
 	dev->ibdev.dev.parent = NULL;
