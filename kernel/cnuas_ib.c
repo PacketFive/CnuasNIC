@@ -4268,6 +4268,48 @@ static int __init cnuas_ib_init(void)
 	unsigned int i;
 	int ret;
 
+	/* Compile-time layout sanity (cnuasnic-ib I2).  Each wire-format
+	 * struct must match the byte size mandated by the IBA spec; a
+	 * stray __packed attribute slip or a missed __be32 would shift
+	 * everything downstream.  These checks cost nothing at runtime
+	 * (BUILD_BUG_ON evaporates after constant-folding) but fail
+	 * the module compile if anyone breaks the layout.
+	 */
+	BUILD_BUG_ON(sizeof(struct cnuas_lrh) != 8);
+	BUILD_BUG_ON(sizeof(struct cnuas_grh) != 40);
+	BUILD_BUG_ON(sizeof(struct cnuas_bth) != 12);
+	BUILD_BUG_ON(sizeof(struct cnuas_reth) != 16);
+	BUILD_BUG_ON(sizeof(struct cnuas_aeth) != 4);
+	BUILD_BUG_ON(sizeof(struct cnuas_atomic_eth) != 28);
+	BUILD_BUG_ON(sizeof(struct cnuas_atomic_ack_eth) != 8);
+	BUILD_BUG_ON(sizeof(struct cnuas_deth) != 8);
+
+	/* Runtime LRH pack/unpack round-trip (cnuasnic-ib I2).  Cheap
+	 * one-shot check at module load that catches any future
+	 * off-by-one in the bit shifts which the size-only
+	 * BUILD_BUG_ONs cannot detect.  pr_err + return -EINVAL on
+	 * mismatch so a broken build fails loudly instead of
+	 * silently corrupting wire frames.
+	 */
+	{
+		struct cnuas_lrh lrh;
+		const u8 vl = 0xa, sl = 0x5, lnh = CNUAS_LNH_BTH;
+		const u16 dlid = 0xbeef, slid = 0xcafe;
+		const u16 pktlen = 0x123;
+
+		cnuas_lrh_init(&lrh, vl, sl, lnh, dlid, slid, pktlen);
+		if (cnuas_lrh_get_vl(&lrh)     != vl    ||
+		    cnuas_lrh_get_lver(&lrh)   != 0     ||
+		    cnuas_lrh_get_sl(&lrh)     != sl    ||
+		    cnuas_lrh_get_lnh(&lrh)    != lnh   ||
+		    cnuas_lrh_get_dlid(&lrh)   != dlid  ||
+		    cnuas_lrh_get_slid(&lrh)   != slid  ||
+		    cnuas_lrh_get_pktlen_words(&lrh) != pktlen) {
+			pr_err("cnuas_ib: LRH self-test FAILED (build bug)\n");
+			return -EINVAL;
+		}
+	}
+
 	cnuas_ll_mode = cnuas_parse_ll_mode(ib_link_layer);
 	pr_info("cnuas_ib: link layer mode = %s\n",
 		cnuas_ll_mode == CNUAS_LL_IB     ? "ib (native InfiniBand)"
