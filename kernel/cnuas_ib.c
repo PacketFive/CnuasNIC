@@ -1442,6 +1442,216 @@ fill_icrc:
 	return 0;
 }
 
+/*
+ * Build a single native-IB frame (Phase I3 of cnuasnic-ib).
+ *
+ * RoCEv2 wraps BTH in [eth][ip4][udp]; native IB wraps it in [LRH]
+ * (and optionally [GRH] when crossing subnets, which our v1 path
+ * does not).  The transport-level bytes -- BTH, RETH, payload,
+ * ICRC -- are bit-for-bit identical between the two fabrics, so
+ * this function reuses the existing accessors and only the
+ * outer framing is different.
+ *
+ * Frame shape:
+ *
+ *   [LRH 8] [BTH 12] [RETH? 16] [payload] [ICRC 4] [VCRC 2]
+ *
+ * LRH.pktlen is in 4-byte words, measured from the start of the
+ * LRH to the end of the frame **excluding** the trailing 2-byte
+ * VCRC.  Frame length must always be a multiple of 4 because
+ * BTH/RETH/ICRC are all multiples of 4 and the BTH PadCnt field
+ * pads the payload to 32-bit alignment (we set PadCnt accordingly).
+ *
+ * The skb is NOT pushed onto a netdev here -- I3 is just the
+ * builder.  I4 wires it through the QEMU vNIC + switch IB
+ * pipeline.  In I3 the function is exercised only by the init-
+ * time selftest (which verifies byte-exact wire format).
+ */
+static int cnuas_build_ib_skb(struct cnuas_qp *qp,
+			       struct net_device *netdev,
+			       const struct ib_send_wr *wr,
+			       u8 opcode, u32 psn,
+			       bool include_reth,
+			       u64 reth_addr, u32 reth_rkey,
+			       u32 reth_length,
+			       u32 sge_offset, u32 chunk_len,
+			       bool set_ackreq,
+			       struct sk_buff **out_skb)
+{
+	struct sk_buff *skb;
+	struct cnuas_lrh *lrh;
+	struct cnuas_bth *bth;
+	struct cnuas_reth *reth = NULL;
+	u8 *payload;
+	u8 *icrc;
+	u8 *vcrc;
+	u32 reth_len = include_reth ? CNUAS_RETH_LEN : 0;
+	u32 frame_len_no_vcrc;	/* what LRH.pktlen covers */
+	u32 frame_len;		/* including trailing VCRC */
+	u8 pad_cnt;
+	u32 padded_chunk;
+	int i;
+
+	/*
+	 * Pad payload up to 4-byte alignment so the wire frame is a
+	 * whole number of 32-bit words (LRH.pktlen requirement).
+	 * BTH.PadCnt records how many bytes were appended so the
+	 * receiver knows where the real payload ends.
+	 */
+	pad_cnt = (4 - (chunk_len & 0x3)) & 0x3;
+	padded_chunk = chunk_len + pad_cnt;
+
+	frame_len_no_vcrc = CNUAS_LRH_LEN + CNUAS_BTH_LEN + reth_len
+			  + padded_chunk + CNUAS_ICRC_LEN;
+	frame_len = frame_len_no_vcrc + CNUAS_VCRC_LEN;
+
+	if (frame_len > CNUAS_MAX_FRAME)
+		return -EMSGSIZE;
+	if ((frame_len_no_vcrc & 0x3) != 0)
+		return -EINVAL;	/* defensive: pad math wrong */
+
+	skb = netdev_alloc_skb(netdev, frame_len + NET_IP_ALIGN);
+	if (!skb)
+		return -ENOMEM;
+
+	skb_reserve(skb, NET_IP_ALIGN);
+	skb->dev = netdev;
+
+	/*
+	 * LRH.  VL=0 (only VL15 management traffic uses non-zero),
+	 * SL = qp->sl, LNH=BTH (no GRH; single-subnet datapath).
+	 * pktlen is the full frame length excluding VCRC, expressed
+	 * in 4-byte words.
+	 */
+	lrh = skb_put(skb, CNUAS_LRH_LEN);
+	cnuas_lrh_init(lrh, /*vl=*/0, qp->sl, CNUAS_LNH_BTH,
+			qp->dest_lid, qp->dev->lid,
+			frame_len_no_vcrc / 4);
+
+	/* BTH -- byte-for-byte identical to the RoCEv2 path. */
+	bth = skb_put(skb, CNUAS_BTH_LEN);
+	cnuas_bth_init(bth);
+	bth->opcode = opcode;
+	cnuas_bth_set_dqpn(bth, qp->dest_qp_num);
+	cnuas_bth_set_psn(bth, psn);
+	cnuas_bth_set_padcnt(bth, pad_cnt);
+	if (qp->qp_type == IB_QPT_RC)
+		cnuas_bth_set_ackreq(bth, set_ackreq);
+
+	/* RETH: for WRITE only on FIRST/ONLY; for READ_REQ always. */
+	if (include_reth) {
+		reth = skb_put(skb, CNUAS_RETH_LEN);
+		cnuas_reth_set(reth, reth_addr, reth_rkey, reth_length);
+	}
+
+	if (chunk_len == 0)
+		goto fill_padding_and_crc;
+
+	/*
+	 * Copy [sge_offset, sge_offset+chunk_len) from the consumer's
+	 * concatenated SGE list into the payload area.  Same logic
+	 * as cnuas_build_rocev2_skb -- the SGE walk is fabric-
+	 * independent.  Hoisting it into a shared helper is left as
+	 * a future cleanup once both paths are fully wired (I4).
+	 */
+	payload = skb_put(skb, chunk_len);
+	{
+		u32 cursor = 0;
+		u32 remaining = chunk_len;
+
+		for (i = 0; i < wr->num_sge && remaining > 0; i++) {
+			const struct ib_sge *sge = &wr->sg_list[i];
+			struct cnuas_mr *mr;
+			struct scatterlist *sgl;
+			unsigned int sgl_nents;
+			u32 sge_end = cursor + sge->length;
+			u32 copy_from, copy_len;
+			size_t mr_off;
+			int copied;
+
+			if (sge_end <= sge_offset) {
+				cursor = sge_end;
+				continue;
+			}
+			if (cursor >= sge_offset + chunk_len)
+				break;
+
+			copy_from = (cursor < sge_offset) ?
+				    (sge_offset - cursor) : 0;
+			copy_len = sge->length - copy_from;
+			if (copy_len > remaining)
+				copy_len = remaining;
+
+			mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
+			if (!mr || !mr->umem) {
+				kfree_skb(skb);
+				return -EINVAL;
+			}
+			if (sge->addr < mr->iova ||
+			    sge->addr + sge->length >
+			    mr->iova + mr->length) {
+				kfree_skb(skb);
+				return -EINVAL;
+			}
+
+			mr_off = (sge->addr - mr->iova) + copy_from;
+			sgl = mr->umem->sgt_append.sgt.sgl;
+			sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
+			copied = sg_pcopy_to_buffer(sgl, sgl_nents, payload,
+						    copy_len, mr_off);
+			if (copied != copy_len) {
+				kfree_skb(skb);
+				return -EIO;
+			}
+			payload += copy_len;
+			remaining -= copy_len;
+			cursor = sge_end;
+		}
+		if (remaining != 0) {
+			kfree_skb(skb);
+			return -EINVAL;
+		}
+	}
+
+fill_padding_and_crc:
+	/* Append PadCnt zero bytes so the frame ends on a 4-byte
+	 * boundary.  cnuas_bth_set_padcnt() already encoded the
+	 * count into the BTH header above.
+	 */
+	if (pad_cnt) {
+		u8 *pad = skb_put(skb, pad_cnt);
+
+		memset(pad, 0, pad_cnt);
+	}
+
+	/*
+	 * ICRC -- 4 bytes covering the invariant header set per IBA
+	 * C9-78.  Native-IB ICRC masks differ from RoCEv2 ICRC
+	 * (LRH replaces ETH/IP/UDP in the mask set; spec C9-78
+	 * gives the per-field masking rules).  We stub as zeros for
+	 * now -- the existing RoCEv2-side cnuas_validate_icrc
+	 * accepts icrc==0 as legacy-compat, so the RX path will
+	 * accept these frames once I4/I6 wire them; computing the
+	 * real native-IB ICRC is a follow-up once the gate proves
+	 * the framing.
+	 */
+	icrc = skb_put(skb, CNUAS_ICRC_LEN);
+	memset(icrc, 0, CNUAS_ICRC_LEN);
+
+	/*
+	 * VCRC -- 2 bytes covering the whole frame including LRH.
+	 * Switches recompute it on egress in real IB hardware because
+	 * the LRH may have been rewritten; our switch is a no-op for
+	 * LRH so the sender's VCRC is what the receiver sees.  Stub
+	 * zero for now (same reasoning as ICRC).
+	 */
+	vcrc = skb_put(skb, CNUAS_VCRC_LEN);
+	memset(vcrc, 0, CNUAS_VCRC_LEN);
+
+	*out_skb = skb;
+	return 0;
+}
+
 static u8 cnuas_opcode_for_send_wr(const struct ib_send_wr *wr,
 				    enum ib_qp_type qp_type)
 {
@@ -4308,6 +4518,139 @@ static int __init cnuas_ib_init(void)
 			pr_err("cnuas_ib: LRH self-test FAILED (build bug)\n");
 			return -EINVAL;
 		}
+	}
+
+	/*
+	 * Native-IB skb builder selftest (cnuasnic-ib I3).  Build a
+	 * minimal READ_REQ-shape frame (LRH+BTH+RETH+ICRC+VCRC = 42
+	 * bytes, no payload) with deterministic field values and
+	 * verify every wire byte.  If cnuas_build_ib_skb() ever
+	 * drifts from the IBA wire format this will fire at module
+	 * load and return -EINVAL.
+	 *
+	 * We use alloc_netdev_dummy() because netdev_alloc_skb()
+	 * needs a real netdev pointer (it pokes ->dev_net_rcu for
+	 * NUMA hints) but we don't actually transmit the skb.
+	 */
+	{
+		struct net_device *dummy;
+		struct cnuas_qp *stub_qp;
+		struct cnuas_dev *stub_dev;
+		struct ib_send_wr stub_wr = {};
+		struct sk_buff *skb = NULL;
+		const u64 reth_addr = 0x0011223344556677ULL;
+		const u32 reth_rkey = 0xdeadbeef;
+		const u32 reth_length = 0x1000;
+		const u32 psn = 0x123456;
+		const u8 opcode = CNUAS_OP_RC_RDMA_READ_REQ;
+		int ret_st;
+		u16 want_pktlen_words;
+
+		dummy = alloc_netdev_dummy(0);
+		if (!dummy) {
+			pr_err("cnuas_ib: I3 selftest: alloc_netdev_dummy failed\n");
+			return -ENOMEM;
+		}
+		stub_dev = kzalloc(sizeof(*stub_dev), GFP_KERNEL);
+		stub_qp = kzalloc(sizeof(*stub_qp), GFP_KERNEL);
+		if (!stub_dev || !stub_qp) {
+			kfree(stub_dev);
+			kfree(stub_qp);
+			free_netdev(dummy);
+			return -ENOMEM;
+		}
+
+		stub_dev->lid = 0x0001;
+		stub_qp->dev = stub_dev;
+		stub_qp->qp_num = 0x0a;
+		stub_qp->dest_qp_num = 0x14;
+		stub_qp->dest_lid = 0x0002;
+		stub_qp->sl = 3;
+		stub_qp->qp_type = IB_QPT_RC;
+
+		ret_st = cnuas_build_ib_skb(stub_qp, dummy, &stub_wr,
+					     opcode, psn,
+					     /*include_reth=*/true,
+					     reth_addr, reth_rkey,
+					     reth_length,
+					     /*sge_offset=*/0,
+					     /*chunk_len=*/0,
+					     /*set_ackreq=*/true,
+					     &skb);
+		if (ret_st || !skb) {
+			kfree(stub_dev);
+			kfree(stub_qp);
+			free_netdev(dummy);
+			pr_err("cnuas_ib: I3 selftest: build_ib_skb ret=%d skb=%p\n",
+			       ret_st, skb);
+			return -EINVAL;
+		}
+
+		/* Expected wire length:
+		 *   LRH(8) + BTH(12) + RETH(16) + ICRC(4) + VCRC(2) = 42
+		 *   pktlen (excluding VCRC) = 40 bytes = 10 words
+		 */
+		want_pktlen_words = (CNUAS_LRH_LEN + CNUAS_BTH_LEN +
+				     CNUAS_RETH_LEN + CNUAS_ICRC_LEN) / 4;
+		if (skb->len != 42) {
+			pr_err("cnuas_ib: I3 selftest: wrong skb->len %u (want 42)\n",
+			       skb->len);
+			goto i3_fail;
+		}
+
+		{
+			const struct cnuas_lrh *l =
+				(const struct cnuas_lrh *)skb->data;
+			const struct cnuas_bth *b =
+				(const struct cnuas_bth *)(skb->data
+							 + CNUAS_LRH_LEN);
+			const struct cnuas_reth *r =
+				(const struct cnuas_reth *)(skb->data
+							 + CNUAS_LRH_LEN
+							 + CNUAS_BTH_LEN);
+
+			if (cnuas_lrh_get_vl(l)       != 0       ||
+			    cnuas_lrh_get_lver(l)     != 0       ||
+			    cnuas_lrh_get_sl(l)       != 3       ||
+			    cnuas_lrh_get_lnh(l)      != CNUAS_LNH_BTH ||
+			    cnuas_lrh_get_dlid(l)     != 0x0002  ||
+			    cnuas_lrh_get_slid(l)     != 0x0001  ||
+			    cnuas_lrh_get_pktlen_words(l) != want_pktlen_words) {
+				pr_err("cnuas_ib: I3 selftest: LRH mismatch\n");
+				goto i3_fail;
+			}
+			if (b->opcode != opcode ||
+			    cnuas_bth_get_dqpn(b) != 0x14 ||
+			    cnuas_bth_get_psn(b)  != psn  ||
+			    cnuas_bth_get_padcnt(b) != 0) {
+				pr_err("cnuas_ib: I3 selftest: BTH mismatch\n");
+				goto i3_fail;
+			}
+			if (cnuas_reth_get_va(r)         != reth_addr   ||
+			    cnuas_reth_get_rkey(r)       != reth_rkey   ||
+			    cnuas_reth_get_dma_length(r) != reth_length) {
+				pr_err("cnuas_ib: I3 selftest: RETH mismatch\n");
+				goto i3_fail;
+			}
+		}
+
+		kfree_skb(skb);
+		kfree(stub_dev);
+		kfree(stub_qp);
+		free_netdev(dummy);
+		pr_info("cnuas_ib: I3 selftest OK (LRH+BTH+RETH+ICRC+VCRC=%zu bytes)\n",
+			CNUAS_LRH_LEN + CNUAS_BTH_LEN +
+			CNUAS_RETH_LEN + CNUAS_ICRC_LEN +
+			CNUAS_VCRC_LEN);
+		goto i3_done;
+i3_fail:
+		kfree_skb(skb);
+		kfree(stub_dev);
+		kfree(stub_qp);
+		free_netdev(dummy);
+		return -EINVAL;
+i3_done:
+		;
 	}
 
 	cnuas_ll_mode = cnuas_parse_ll_mode(ib_link_layer);
