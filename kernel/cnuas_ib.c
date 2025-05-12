@@ -1652,6 +1652,50 @@ fill_padding_and_crc:
 	return 0;
 }
 
+/*
+ * Link-layer-aware TX dispatcher (Phase I4 of cnuasnic-ib).
+ *
+ * Picks RoCEv2 or native-IB framing based on the configured link
+ * layer for the QP's port.  Both builders produce a single skb
+ * carrying one BTH-bearing frame at a specific PSN; the caller
+ * (post_send) is unchanged and treats the resulting skb the same
+ * way regardless of framing -- the QEMU vNIC just send()s it on
+ * the SEQPACKET socket and the switch's classify_frame() in
+ * AUTO mode detects LRH vs Ethernet at the first byte.
+ *
+ * Port resolution: ports are 1-indexed in IBA.  QPs don't carry a
+ * port number directly in our struct (we only have one port per
+ * device today), so we hard-code port 1; the hybrid-mode work in
+ * I8 will plumb per-QP port numbers if it lands.
+ */
+static int cnuas_build_skb(struct cnuas_qp *qp,
+			    struct cnuas_adapter *adapter,
+			    const struct ib_send_wr *wr,
+			    u8 opcode, u32 psn,
+			    bool include_reth,
+			    u64 reth_addr, u32 reth_rkey,
+			    u32 reth_length,
+			    u32 sge_offset, u32 chunk_len,
+			    bool set_ackreq,
+			    struct sk_buff **out_skb)
+{
+	enum rdma_link_layer ll = cnuas_port_link_layer(1);
+
+	if (ll == IB_LINK_LAYER_INFINIBAND)
+		return cnuas_build_ib_skb(qp, adapter->netdev, wr,
+					   opcode, psn,
+					   include_reth,
+					   reth_addr, reth_rkey,
+					   reth_length,
+					   sge_offset, chunk_len,
+					   set_ackreq, out_skb);
+
+	return cnuas_build_rocev2_skb(qp, adapter, wr, opcode, psn,
+				       include_reth, reth_addr, reth_rkey,
+				       reth_length, sge_offset, chunk_len,
+				       set_ackreq, out_skb);
+}
+
 static u8 cnuas_opcode_for_send_wr(const struct ib_send_wr *wr,
 				    enum ib_qp_type qp_type)
 {
@@ -2191,10 +2235,30 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 		u8 only_op;
 		int i;
 
-		if (!qp->is_roce) {
-			ret = -EOPNOTSUPP;
-			*bad_wr = wr;
-			break;
+		/*
+		 * Reject WRs before the QP has been fully wired to a
+		 * destination.  In RoCEv2 mode this means modify_qp(RTR)
+		 * with an AH that pointed at RDMA_AH_ATTR_TYPE_ROCE
+		 * (sets qp->is_roce).  In native-IB mode (Phase I4) the
+		 * destination is the LID latched into qp->dest_lid by
+		 * modify_qp(RTR) with an AH of type RDMA_AH_ATTR_TYPE_IB;
+		 * is_roce stays false but we have a valid LID to route
+		 * to, so we honour the WR.  UD QPs need no connection-
+		 * wide destination (the AH lives on the WR) so they pass
+		 * either guard.
+		 */
+		{
+			enum rdma_link_layer ll = cnuas_port_link_layer(1);
+			bool have_dest = qp->is_roce
+				      || (qp->qp_type == IB_QPT_UD)
+				      || (ll == IB_LINK_LAYER_INFINIBAND
+					  && qp->dest_lid != 0);
+
+			if (!have_dest) {
+				ret = -EOPNOTSUPP;
+				*bad_wr = wr;
+				break;
+			}
 		}
 
 		only_op = cnuas_opcode_for_send_wr(wr, qp->qp_type);
@@ -2408,7 +2472,7 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 				break;
 			}
 
-			ret = cnuas_build_rocev2_skb(
+			ret = cnuas_build_skb(
 				qp, adapter, wr, only_op, psn,
 				true /* include_reth */,
 				rwr->remote_addr, rwr->rkey, reth_length,
@@ -2640,7 +2704,7 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 				u64 frag_wr_id = is_last ? wr->wr_id : 0;
 				u32 frag_bytes = is_last ? payload_len : 0;
 
-				ret = cnuas_build_rocev2_skb(
+				ret = cnuas_build_skb(
 					qp, adapter, wr, op, psn,
 					include_reth,
 					reth_addr, reth_rkey, reth_length,
