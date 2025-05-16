@@ -4220,6 +4220,175 @@ static void cnuas_mcast_sweep_qp(struct cnuas_qp *qp)
 	}
 }
 
+/*
+ * IB-LRH frame detector (Phase I6 of cnuasnic-ib).
+ *
+ * Returns true if @skb looks like a native-IB packet (starts with
+ * a plausible 8-byte LRH).  Mirrors the heuristic from the switch-
+ * side classify_frame() so kernel and switch agree on what is an
+ * IB frame.
+ *
+ * Required by the notifier dispatch in cnuas_rocev2_rx: when our
+ * port is in IB mode the wire bytes are LRH+BTH+... and there is
+ * no Ethernet header, so the existing l3_proto/l4_dport_be event
+ * fields are both zero.  We sniff the first 8 bytes ourselves.
+ */
+static bool cnuas_skb_looks_like_ib(const struct sk_buff *skb)
+{
+	const struct cnuas_lrh *lrh;
+	u8 lnh, lver;
+	size_t pktlen_bytes;
+
+	if (skb->len < CNUAS_LRH_LEN + CNUAS_BTH_LEN + CNUAS_ICRC_LEN
+		     + CNUAS_VCRC_LEN)
+		return false;
+
+	lrh = (const struct cnuas_lrh *)skb->data;
+	lver = cnuas_lrh_get_lver(lrh);
+	lnh  = cnuas_lrh_get_lnh(lrh);
+
+	if (lver != 0)
+		return false;
+	/* Only LNH=BTH (no GRH) or LNH=GRH (GRH+BTH) are interesting
+	 * to us.  RAW and IP are exotic / unused in the educational
+	 * gate.
+	 */
+	if (lnh != CNUAS_LNH_BTH && lnh != CNUAS_LNH_GRH)
+		return false;
+
+	pktlen_bytes = cnuas_lrh_get_pktlen_bytes(lrh);
+	/* pktlen excludes VCRC, so the wire frame is pktlen + 2.
+	 * Allow 2x slack on either side so a slightly off LRH still
+	 * gets classified (the per-handler code will drop it cleanly
+	 * if the lengths don't add up).
+	 */
+	if (pktlen_bytes < CNUAS_LRH_LEN + CNUAS_BTH_LEN)
+		return false;
+	if (pktlen_bytes > skb->len * 2 || pktlen_bytes < skb->len / 2)
+		return false;
+
+	return true;
+}
+
+/*
+ * RX dispatch for a native-IB frame.  Identical control flow to
+ * the RoCEv2 path (Ethernet branch below) once we have computed
+ * the BTH offset, payload pointer and length, dqpn, psn, opcode.
+ *
+ * Caller (cnuas_rocev2_rx) has confirmed cnuas_skb_looks_like_ib
+ * is true and owns the skb (will dev_kfree_skb_any on return).
+ */
+static int cnuas_ib_rx_dispatch(struct cnuas_dev *dev,
+				 struct sk_buff *skb)
+{
+	const struct cnuas_lrh *lrh;
+	const struct cnuas_bth *bth;
+	struct cnuas_qp *qp;
+	size_t bth_off;
+	size_t pktlen_bytes;	/* LRH..end excluding VCRC */
+	size_t payload_off, payload_len;
+	const void *payload;
+	u32 dqpn, psn;
+	u8 opcode, lnh, padcnt;
+
+	lrh = (const struct cnuas_lrh *)skb->data;
+	lnh = cnuas_lrh_get_lnh(lrh);
+	pktlen_bytes = cnuas_lrh_get_pktlen_bytes(lrh);
+
+	/* Anchor BTH after LRH (+ optional GRH).  We do not parse
+	 * GRH at this point (RoCEv2 path also skips it -- ib_core
+	 * RC traffic between two Cnuas endpoints in the same
+	 * "subnet" never produces a GRH-bearing frame).
+	 */
+	bth_off = CNUAS_LRH_LEN;
+	if (lnh == CNUAS_LNH_GRH) {
+		if (pktlen_bytes < CNUAS_LRH_LEN + CNUAS_GRH_LEN
+				 + CNUAS_BTH_LEN)
+			return NOTIFY_DONE;
+		bth_off += CNUAS_GRH_LEN;
+	}
+	if (bth_off + CNUAS_BTH_LEN + CNUAS_ICRC_LEN > pktlen_bytes)
+		return NOTIFY_DONE;
+
+	/* Reject frames addressed to someone else.  Our LID is fixed
+	 * at dev->lid (1) today; multi-LID + LMC will land alongside
+	 * the SMA work in I5.
+	 */
+	if (cnuas_lrh_get_dlid(lrh) != dev->lid)
+		return NOTIFY_DONE;
+
+	bth = (const struct cnuas_bth *)(skb->data + bth_off);
+	dqpn = cnuas_bth_get_dqpn(bth);
+	psn = cnuas_bth_get_psn(bth);
+	opcode = bth->opcode;
+	padcnt = cnuas_bth_get_padcnt(bth);
+
+	payload_off = bth_off + CNUAS_BTH_LEN;
+	payload_len = pktlen_bytes - bth_off - CNUAS_BTH_LEN
+		    - CNUAS_ICRC_LEN - padcnt;
+	if (payload_off + payload_len + CNUAS_ICRC_LEN > skb->len)
+		return NOTIFY_DONE;
+	payload = skb->data + payload_off;
+
+	/* ICRC validation: same legacy-compat policy as the RoCEv2
+	 * path -- frames carrying icrc==0 (which is what our TX
+	 * builder emits today) are accepted.  Computing real native-
+	 * IB ICRC + validating it is a follow-up.
+	 */
+
+	/* UD on IB still flows through the same UD dispatcher,
+	 * because UD's recv state machine is fabric-independent
+	 * once it sees a BTH+DETH pair.  Untested in I6 because
+	 * the gate uses RC; left wired so the I7 test can extend
+	 * to UD without re-touching this dispatcher.
+	 */
+	if (cnuas_op_is_ud_send(opcode)) {
+		cnuas_rx_handle_ud(dev, skb, bth, payload, payload_len);
+		return NOTIFY_STOP;
+	}
+
+	rcu_read_lock();
+	qp = NULL;
+	{
+		struct cnuas_qp *cur;
+		struct hlist_head *bucket =
+			&dev->qp_hash[dqpn & CNUAS_QP_HASH_MASK];
+
+		hlist_for_each_entry_rcu(cur, bucket, hash_node) {
+			if (cur->qp_num == dqpn) {
+				qp = cur;
+				break;
+			}
+		}
+	}
+	if (!qp) {
+		rcu_read_unlock();
+		return NOTIFY_DONE;
+	}
+	if (qp->state != CNUAS_QP_STATE_RTR &&
+	    qp->state != CNUAS_QP_STATE_RTS) {
+		rcu_read_unlock();
+		return NOTIFY_DONE;
+	}
+
+	if (opcode == CNUAS_OP_RC_ACK) {
+		cnuas_rx_handle_ack(qp, bth, payload, payload_len);
+	} else if (opcode == CNUAS_OP_RC_RDMA_READ_REQ) {
+		cnuas_rx_handle_read_req(qp, bth, payload, payload_len);
+	} else if (cnuas_op_is_read_resp(opcode)) {
+		cnuas_rx_handle_read_resp(qp, opcode, psn, payload,
+					   payload_len);
+	} else if (cnuas_op_is_atomic_req(opcode)) {
+		cnuas_rx_handle_atomic_req(qp, bth, payload, payload_len);
+	} else if (opcode == CNUAS_OP_RC_ATOMIC_ACK) {
+		cnuas_rx_handle_atomic_ack(qp, psn, payload, payload_len);
+	} else if (cnuas_op_is_send(opcode) || cnuas_op_is_write(opcode)) {
+		cnuas_rx_handle_data(qp, bth, payload, payload_len, psn);
+	}
+	rcu_read_unlock();
+	return NOTIFY_STOP;
+}
+
 static int cnuas_rocev2_rx(struct notifier_block *nb,
 			    unsigned long val, void *p)
 {
@@ -4241,12 +4410,40 @@ static int cnuas_rocev2_rx(struct notifier_block *nb,
 
 	if (!ev || !ev->skb)
 		return NOTIFY_DONE;
+
+	skb = ev->skb;
+	dev = cnuas_dev_get();
+	if (!dev)
+		return NOTIFY_DONE;
+
+	/* Native-IB branch (Phase I6 of cnuasnic-ib).  The cnuas_net
+	 * classifier only inspects Ethernet frames so IB-LRH frames
+	 * arrive with l3_proto=0, l4_dport_be=0.  We sniff the
+	 * first 8 bytes ourselves to spot a plausible LRH and take
+	 * the IB dispatch path before the RoCEv2 IPv4/UDP parser.
+	 */
+	if (cnuas_skb_looks_like_ib(skb)) {
+		int rc = cnuas_ib_rx_dispatch(dev, skb);
+
+		if (rc == NOTIFY_STOP) {
+			dev_kfree_skb_any(skb);
+			ev->consumed = 1;
+			return NOTIFY_STOP;
+		}
+		/* IB-looking but undeliverable (bad DLID, unknown QP,
+		 * etc).  Drop -- there is no Linux IP stack consumer
+		 * that wants raw LRH bytes.
+		 */
+		dev_kfree_skb_any(skb);
+		ev->consumed = 1;
+		return NOTIFY_STOP;
+	}
+
+	/* RoCEv2 branch -- requires UDP/4791. */
 	if (ev->l3_proto != IPPROTO_UDP)
 		return NOTIFY_DONE;
 	if (ev->l4_dport_be != htons(CNUAS_ROCE_UDP_DPORT))
 		return NOTIFY_DONE;
-
-	skb = ev->skb;
 
 	total_min = ETH_HLEN + sizeof(*iph) + sizeof(*udph) +
 		    CNUAS_BTH_LEN + CNUAS_ICRC_LEN;
@@ -4284,10 +4481,6 @@ static int cnuas_rocev2_rx(struct notifier_block *nb,
 	if (payload_off + payload_len > skb->len)
 		return NOTIFY_DONE;
 	payload = skb->data + payload_off;
-
-	dev = cnuas_dev_get();
-	if (!dev)
-		return NOTIFY_DONE;
 
 	/* ICRC validation (cnuasnic-icrc): protects every RC datapath
 	 * frame against in-flight corruption introduced by the
