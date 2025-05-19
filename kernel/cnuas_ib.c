@@ -4998,6 +4998,34 @@ i3_done:
 			ib_dealloc_device(&dev->ibdev);
 			return ret;
 		}
+
+		/* Native-IB LID derivation (Phase I7 of cnuasnic-ib).
+		 *
+		 * Every CA needs a unique LID inside the IB subnet.
+		 * Real fabrics get LIDs assigned by an SM during
+		 * subnet discovery; for I7 we run without an SM, so
+		 * we synthesise the LID deterministically from the
+		 * last byte of the netdev MAC.  Our QEMU launch
+		 * scheme assigns MACs 52:54:00:42:00:NN so vm-aN
+		 * lands at LID N.  When the in-switch SM ships in
+		 * Phase I5e it will overwrite this with whatever the
+		 * SM-assigned LID is.
+		 *
+		 * 0 is the IBA "invalid LID" sentinel so we clamp
+		 * the low byte into [1..0xfe] (0xff being permissive-
+		 * LID which we never want as a unicast destination).
+		 */
+		{
+			u8 last = dev->netdev->dev_addr[ETH_ALEN - 1];
+
+			if (last == 0)
+				last = 1;
+			else if (last == 0xff)
+				last = 0xfe;
+			dev->lid = last;
+			pr_info("cnuas_ib: derived LID %u from MAC %pM\n",
+				dev->lid, dev->netdev->dev_addr);
+		}
 	}
 
 	ret = ib_register_device(&dev->ibdev, CNUAS_IB_DRV_NAME, NULL);
