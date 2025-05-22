@@ -432,6 +432,60 @@ static int cnuas_query_pkey(struct ib_device *ibdev, u32 port_num,
 	return 0;
 }
 
+/*
+ * process_mad (Phase I5a of cnuasnic-ib).
+ *
+ * ib_core's MAD subsystem hands us every MAD it receives on QP0
+ * (SMI -- IB_MGMT_CLASS_SUBN_LID_ROUTED / SUBN_DIRECTED_ROUTE)
+ * and QP1 (GSI -- everything else: SA, CM, PMA, ...).  We have
+ * "right of first refusal": we can answer the MAD ourselves
+ * (IB_MAD_RESULT_SUCCESS | IB_MAD_RESULT_REPLY), consume it
+ * silently (... | IB_MAD_RESULT_CONSUMED), or ignore it
+ * (IB_MAD_RESULT_SUCCESS without REPLY) and let any registered
+ * userspace agent (opensm via ib_umad, etc) handle it.
+ *
+ * In I5a we stub the responder: return IB_MAD_RESULT_SUCCESS for
+ * everything, no reply.  This is enough to:
+ *
+ *   1. let ib_register_mad_agent() succeed against this device,
+ *      because the agent registration path checks process_mad !=
+ *      NULL before opening the MAD port for the device
+ *   2. expose /dev/infiniband/umad<N> + issm<N> char devices
+ *      so userspace MAD tools (sminfo, smpquery, opensm) can
+ *      attach and start sending MADs at us
+ *   3. drop SM probes silently rather than NAKing them, which
+ *      keeps the SM polling loop from going into a fast retry
+ *      storm against a non-responsive port
+ *
+ * Real GET handlers (NodeInfo, PortInfo, ...) land in I5b.
+ */
+static int cnuas_process_mad(struct ib_device *ibdev, int mad_flags,
+			      u32 port_num, const struct ib_wc *in_wc,
+			      const struct ib_grh *in_grh,
+			      const struct ib_mad *in_mad,
+			      struct ib_mad *out_mad,
+			      size_t *out_mad_size,
+			      u16 *out_mad_pkey_index)
+{
+	(void)ibdev;
+	(void)mad_flags;
+	(void)port_num;
+	(void)in_wc;
+	(void)in_grh;
+	(void)in_mad;
+	(void)out_mad;
+	(void)out_mad_size;
+	(void)out_mad_pkey_index;
+
+	/* Stub: acknowledge receipt without replying.  The MAD
+	 * agent stack treats this as "we handled it; no response
+	 * needed" so the SM won't retry the query; it'll just
+	 * record us as a silent peer.  Real attribute responders
+	 * land in I5b (GET) and I5c (SET + directed-route).
+	 */
+	return IB_MAD_RESULT_SUCCESS;
+}
+
 static int cnuas_alloc_ucontext(struct ib_ucontext *ibctx,
 				 struct ib_udata *udata)
 {
@@ -631,8 +685,20 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 	struct cnuas_qp *qp = to_cnuas_qp(ibqp);
 	u32 ring_size = 0;
 
+	/*
+	 * Accept RC, UD, plus the two special MAD QP types ib_core
+	 * needs to manage subnet (QP0 = SMI) and general management
+	 * (QP1 = GSI) traffic.  Both special types are UD under the
+	 * hood -- they carry MAD payloads in unreliable datagrams
+	 * with fixed well-known QPNs.  This is required for
+	 * ib_register_mad_agent() to succeed; without it ib_core
+	 * never opens the MAD subsystem for this device and tools
+	 * like sminfo / ibnetdiscover have nothing to talk to.
+	 */
 	if (attr->qp_type != IB_QPT_RC &&
-	    attr->qp_type != IB_QPT_UD)
+	    attr->qp_type != IB_QPT_UD &&
+	    attr->qp_type != IB_QPT_SMI &&
+	    attr->qp_type != IB_QPT_GSI)
 		return -EOPNOTSUPP;
 
 	if (attr->cap.max_send_wr > CNUAS_MAX_QP_WR ||
@@ -643,13 +709,14 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 	qp->recv_cq = to_cnuas_cq(attr->recv_cq);
 	qp->qp_type = attr->qp_type;
 	qp->state = CNUAS_QP_STATE_RESET;
-	/* UD QPs don't carry a connection-wide AH; modify_qp doesn't
-	 * set IB_QP_AV, so qp->is_roce would otherwise stay false and
-	 * the post_send guard rejects every WR.  We only support
-	 * RoCEv2 transport here, so latch is_roce=true unconditionally
-	 * for UD; RC will still toggle it via modify_qp(RTR).
+	/* UD-family QPs (UD, SMI, GSI) don't carry a connection-wide
+	 * AH; modify_qp doesn't set IB_QP_AV, so qp->is_roce would
+	 * otherwise stay false and the post_send guard rejects every
+	 * WR.  Mark them all UD-like for routing-state purposes.
 	 */
-	if (attr->qp_type == IB_QPT_UD)
+	if (attr->qp_type == IB_QPT_UD ||
+	    attr->qp_type == IB_QPT_SMI ||
+	    attr->qp_type == IB_QPT_GSI)
 		qp->is_roce = true;
 
 	spin_lock_init(&qp->sq_lock);
@@ -732,7 +799,28 @@ static int cnuas_create_qp(struct ib_qp *ibqp,
 	INIT_HLIST_NODE(&qp->hash_node);
 
 	spin_lock(&dev->qp_lock);
-	qp->qp_num = dev->next_qp_num++;
+	/*
+	 * IBA reserves QPN 0 for SMI (subnet management) and QPN 1
+	 * for GSI (general management); every other QP gets a number
+	 * from our running counter.  ib_register_mad_agent() in
+	 * ib_core looks up these QPs by type and expects the
+	 * special QPNs, so we must hand them out exactly here.
+	 *
+	 * Our regular allocator starts at CNUAS_QPN_USER_BASE so
+	 * the well-known 0 and 1 are never colonized by a UD/RC
+	 * consumer; if both special QPs get destroyed and re-created
+	 * (rare), we still hand them back at 0/1 because the type
+	 * dictates the number, not the counter.
+	 */
+	if (attr->qp_type == IB_QPT_SMI) {
+		qp->qp_num = 0;
+	} else if (attr->qp_type == IB_QPT_GSI) {
+		qp->qp_num = 1;
+	} else {
+		if (dev->next_qp_num < CNUAS_QPN_USER_BASE)
+			dev->next_qp_num = CNUAS_QPN_USER_BASE;
+		qp->qp_num = dev->next_qp_num++;
+	}
 	hlist_add_head_rcu(&qp->hash_node,
 			   &dev->qp_hash[qp->qp_num & CNUAS_QP_HASH_MASK]);
 	spin_unlock(&dev->qp_lock);
@@ -1723,6 +1811,8 @@ static u8 cnuas_opcode_for_send_wr(const struct ib_send_wr *wr,
 			return 0xff;
 		}
 	case IB_QPT_UD:
+	case IB_QPT_SMI:
+	case IB_QPT_GSI:
 		return with_imm ? CNUAS_OP_UD_SEND_ONLY_IMM
 				: CNUAS_OP_UD_SEND_ONLY;
 	default:
@@ -2249,8 +2339,11 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 		 */
 		{
 			enum rdma_link_layer ll = cnuas_port_link_layer(1);
+			bool ud_like = qp->qp_type == IB_QPT_UD
+				    || qp->qp_type == IB_QPT_SMI
+				    || qp->qp_type == IB_QPT_GSI;
 			bool have_dest = qp->is_roce
-				      || (qp->qp_type == IB_QPT_UD)
+				      || ud_like
 				      || (ll == IB_LINK_LAYER_INFINIBAND
 					  && qp->dest_lid != 0);
 
@@ -2282,7 +2375,9 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 		 *
 		 *   [eth][ipv4][udp][bth][deth][payload][icrc]
 		 */
-		if (qp->qp_type == IB_QPT_UD) {
+		if (qp->qp_type == IB_QPT_UD ||
+		    qp->qp_type == IB_QPT_SMI ||
+		    qp->qp_type == IB_QPT_GSI) {
 			const struct ib_ud_wr *uwr = ud_wr(wr);
 			struct cnuas_ah *ah;
 			struct sk_buff *skb;
@@ -4687,6 +4782,10 @@ static const struct ib_device_ops cnuas_ib_ops = {
 	.get_link_layer = cnuas_get_link_layer,
 	.get_port_immutable = cnuas_get_port_immutable,
 
+	/* MAD subsystem (Phase I5a).  Stub responder; per-attribute
+	 * GET handlers land in I5b. */
+	.process_mad = cnuas_process_mad,
+
 	.alloc_ucontext = cnuas_alloc_ucontext,
 	.dealloc_ucontext = cnuas_dealloc_ucontext,
 
@@ -4927,7 +5026,7 @@ i3_done:
 	dev->gid.global.interface_id = cpu_to_be64(dev->node_guid);
 
 	spin_lock_init(&dev->qp_lock);
-	dev->next_qp_num = 1;
+	dev->next_qp_num = CNUAS_QPN_USER_BASE;
 	for (i = 0; i < CNUAS_QP_HASH_SIZE; i++)
 		INIT_HLIST_HEAD(&dev->qp_hash[i]);
 	xa_init_flags(&dev->mr_xa, XA_FLAGS_ALLOC1);

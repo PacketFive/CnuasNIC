@@ -18,6 +18,22 @@
 #define CNUAS_ABI_VERSION    1
 
 #define CNUAS_MAX_QP         256
+
+/*
+ * QPN allocation policy.
+ *
+ * IBA reserves QPN 0 for SMI (subnet management) and QPN 1 for GSI
+ * (general management).  Every other QP gets a value >=
+ * CNUAS_QPN_USER_BASE from a running counter so the well-known
+ * MAD QPNs are never colonized by a UD/RC consumer.
+ *
+ * We pick 2 as the user base so we leave only the two reserved
+ * slots out of the counter range (anything higher just wastes a
+ * few QPN bits per device).
+ */
+#define CNUAS_QPN_SMI        0u
+#define CNUAS_QPN_GSI        1u
+#define CNUAS_QPN_USER_BASE  2u
 #define CNUAS_MAX_CQ         256
 #define CNUAS_MAX_MR         256
 #define CNUAS_MAX_PD         64
