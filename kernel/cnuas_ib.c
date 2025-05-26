@@ -15,6 +15,7 @@
 #include <rdma/ib_user_verbs.h>
 #include <rdma/ib_umem.h>
 #include <rdma/ib_mad.h>
+#include <rdma/ib_smi.h>
 #include <rdma/ib_addr.h>
 
 #include "cnuas_ib.h"
@@ -433,31 +434,214 @@ static int cnuas_query_pkey(struct ib_device *ibdev, u32 port_num,
 }
 
 /*
- * process_mad (Phase I5a of cnuasnic-ib).
+ * SMA GET handlers (Phase I5b of cnuasnic-ib).
+ *
+ * Real responders for the attributes that opensm + smpquery +
+ * ibnetdiscover poll on every IB port discovery sweep:
+ *
+ *   NodeDescription   - 64 ASCII bytes identifying the node
+ *   NodeInfo          - vendor, GUIDs, port count, base/class version
+ *   PortInfo          - per-port state, LID, LMC, MTU, link width, etc.
+ *   PKeyTable         - partition keys (we support only the default 0xFFFF)
+ *   GUIDInfo          - additional port GUIDs (we have only the base one)
+ *
+ * Wire format follows IBA Vol1 §14.  Each handler fills @smp->data
+ * (the 64-byte attribute payload) starting at offset 0; the per-
+ * attribute struct sizes are < 64 B which is the SMP data window.
+ *
+ * Conventions inherited from the IBA-canonical responders (mlx4,
+ * mlx5) which we mirror so userspace tooling sees consistent
+ * results:
+ *   * partition_cap = 1     (one P_Key partition: 0xFFFF)
+ *   * vendor_id     = 0x1AF4 (PacketFive Cnuas, 3 bytes)
+ *   * device_id     = 0x10F0 (Cnuas RoCE-IB-vNIC)
+ *   * sys_guid = node_guid (single-port CA convention)
+ *   * port_guid = node_guid + port_num - 1
+ */
+
+static void cnuas_sma_handle_node_desc(struct cnuas_dev *dev,
+					struct ib_smp *smp)
+{
+	/* Description is just a 64-byte field, NUL-padded.  IBA
+	 * convention: human-readable identifier; we use the kernel
+	 * device's node_desc which sysfs maintains.
+	 */
+	memset(smp->data, 0, IB_SMP_DATA_SIZE);
+	strncpy((char *)smp->data, dev->ibdev.node_desc,
+		IB_DEVICE_NODE_DESC_MAX);
+}
+
+static void cnuas_sma_handle_node_info(struct cnuas_dev *dev,
+					u32 port_num, struct ib_smp *smp)
+{
+	struct ib_node_info *ni = (struct ib_node_info *)smp->data;
+
+	memset(smp->data, 0, IB_SMP_DATA_SIZE);
+
+	ni->base_version  = IB_MGMT_BASE_VERSION;
+	ni->class_version = 1;
+	ni->node_type     = RDMA_NODE_IB_CA;
+	ni->num_ports     = dev->ibdev.phys_port_cnt;
+	/* On a single-port CA the system / node / port GUIDs are
+	 * conventionally derived from the same EUI-64.  Real HCAs
+	 * use the same value for sys_guid + node_guid; port_guid
+	 * differs by port_num - 1.  We have one port so they're
+	 * all equal.
+	 */
+	ni->sys_guid      = cpu_to_be64(dev->node_guid);
+	ni->node_guid     = cpu_to_be64(dev->node_guid);
+	ni->port_guid     = cpu_to_be64(dev->node_guid + port_num - 1);
+	ni->partition_cap = cpu_to_be16(1);
+	ni->device_id     = cpu_to_be16(CNUAS_DEVICE_ID);
+	ni->revision      = cpu_to_be32(1);
+	ni->local_port_num = (u8)port_num;
+	/* IBA encodes vendor_id as 3 bytes; we hold a 16-bit
+	 * CNUAS_VENDOR_ID so zero-extend the high byte.
+	 */
+	ni->vendor_id[0]  = 0;
+	ni->vendor_id[1]  = (CNUAS_VENDOR_ID >> 8) & 0xff;
+	ni->vendor_id[2]  = CNUAS_VENDOR_ID & 0xff;
+}
+
+static void cnuas_sma_handle_port_info(struct cnuas_dev *dev,
+					u32 port_num, struct ib_smp *smp)
+{
+	struct ib_port_info *pi = (struct ib_port_info *)smp->data;
+	bool link_up = dev->netdev ? netif_carrier_ok(dev->netdev) : false;
+
+	memset(smp->data, 0, IB_SMP_DATA_SIZE);
+
+	pi->mkey       = 0;
+	pi->gid_prefix = cpu_to_be64(0xfe80000000000000ULL);
+	pi->lid        = cpu_to_be16(dev->lid);
+	pi->sm_lid     = cpu_to_be16(1);
+	/* cap_mask: IB Spec Annex A4.3.1.  We surface the same
+	 * caps we report in query_port (CM, REINIT, SM/Notice/Trap
+	 * on native-IB ports).  Bits are big-endian on the wire.
+	 */
+	pi->cap_mask   = cpu_to_be32(IB_PORT_CM_SUP
+				   | IB_PORT_REINIT_SUP
+				   | IB_PORT_SM
+				   | IB_PORT_NOTICE_SUP
+				   | IB_PORT_TRAP_SUP);
+	pi->diag_code  = 0;
+	pi->mkey_lease_period = 0;
+	pi->local_port_num = (u8)port_num;
+
+	/* link_width: bits[7:4] = enabled, bits[3:0] = supported.
+	 * 0x01 = 1X, 0x02 = 4X, 0x04 = 8X, 0x08 = 12X.  We claim 4X.
+	 */
+	pi->link_width_enabled    = 0x02;
+	pi->link_width_supported  = 0x02;
+	pi->link_width_active     = link_up ? 0x02 : 0;
+	/* linkspeed_portstate: high 4 = speed, low 4 = port state.
+	 * The 4-bit speed field encodes legacy speeds only
+	 * (1=SDR, 2=DDR, 4=QDR); EDR/HDR/NDR use the
+	 * link_speed_ext field which we leave zero.  Claim QDR-
+	 * equivalent (4) so the value fits the 4-bit slot.
+	 * Port state: 1 = DOWN, 2 = INIT, 3 = ARMED, 4 = ACTIVE.
+	 */
+	pi->linkspeed_portstate = (4 << 4) | (link_up ? 4 : 1);
+	/* portphysstate_linkdown: high 4 = physical state
+	 * (5=LinkUp, 3=Disabled), low 4 = link-down default state.
+	 */
+	pi->portphysstate_linkdown = ((link_up ? 5 : 3) << 4) | 2;
+	/* mkeyprot_resv_lmc: high 2 = mkey protect, mid 3 = resv,
+	 * low 3 = LMC.  LMC=0 (single LID per port).
+	 */
+	pi->mkeyprot_resv_lmc = 0;
+	/* linkspeedactive_enabled: high 4 = active speed,
+	 * low 4 = enabled speeds.  4 = QDR.
+	 */
+	pi->linkspeedactive_enabled = (4 << 4) | 4;
+	/* neighbormtu_mastersmsl: high 4 = neighbor MTU
+	 * (5 = 4096 bytes), low 4 = master SM SL.
+	 */
+	pi->neighbormtu_mastersmsl = (5 << 4) | 0;
+	/* vlcap_inittype: high 4 = VL cap (1 = VL0 only), low 4 = init type. */
+	pi->vlcap_inittype = (1 << 4) | 0;
+	pi->vl_high_limit = 0;
+	pi->vl_arb_high_cap = 0;
+	pi->vl_arb_low_cap = 0;
+	/* inittypereply_mtucap: high 4 = init type reply, low 4 =
+	 * MTU cap (5 = 4096).
+	 */
+	pi->inittypereply_mtucap = 5;
+	pi->vlstallcnt_hoqlife = 0;
+	pi->operationalvl_pei_peo_fpi_fpo = (1 << 4);  /* 1 op VL */
+	pi->mkey_violations = 0;
+	pi->pkey_violations = 0;
+	pi->qkey_violations = 0;
+	pi->guid_cap = 1;
+	pi->clientrereg_resv_subnetto = 18;  /* 4.096us * 2^18 = ~1s */
+	pi->resv_resptimevalue = 14;          /* 4.096us * 2^14 = ~67ms */
+	pi->localphyerrors_overrunerrors = 0;
+}
+
+static void cnuas_sma_handle_pkey_table(struct ib_smp *smp)
+{
+	__be16 *pkeys = (__be16 *)smp->data;
+	int i;
+
+	/* 32 P_Keys per SMP block (block_num in attr_mod selects
+	 * which 32-entry slab).  We only have one P_Key (0xFFFF
+	 * for partition full membership) and ignore block_num
+	 * because every block beyond the first is zeros.
+	 */
+	memset(smp->data, 0, IB_SMP_DATA_SIZE);
+	pkeys[0] = cpu_to_be16(0xFFFF);
+	(void)i;
+}
+
+static void cnuas_sma_handle_guid_info(struct cnuas_dev *dev,
+					struct ib_smp *smp)
+{
+	__be64 *guids = (__be64 *)smp->data;
+
+	/* IBA: 8 GUIDs per SMP block; we only synthesise the one we
+	 * already exposed via node_guid.  Slot 0 = base GUID; the
+	 * remaining 7 stay zero (= "not used").
+	 */
+	memset(smp->data, 0, IB_SMP_DATA_SIZE);
+	guids[0] = cpu_to_be64(dev->node_guid);
+}
+
+static void cnuas_sma_handle_sl_to_vl(struct ib_smp *smp)
+{
+	/* 16 SL-to-VL entries, each 4 bits, packed into 8 bytes.
+	 * Identity mapping: SL 0..7 -> VL 0..7; SL 8..15 -> VL 0
+	 * (because we only support 1 VL).
+	 */
+	memset(smp->data, 0, IB_SMP_DATA_SIZE);
+	/* Single VL: map every SL to VL 0 by leaving the whole
+	 * table zero.
+	 */
+}
+
+static void cnuas_sma_handle_vl_arb_table(struct ib_smp *smp)
+{
+	/* VL arbitration weights.  Single VL -> all-zero is
+	 * correct (no contention).
+	 */
+	memset(smp->data, 0, IB_SMP_DATA_SIZE);
+}
+
+/*
+ * process_mad (Phase I5a + I5b of cnuasnic-ib).
  *
  * ib_core's MAD subsystem hands us every MAD it receives on QP0
  * (SMI -- IB_MGMT_CLASS_SUBN_LID_ROUTED / SUBN_DIRECTED_ROUTE)
- * and QP1 (GSI -- everything else: SA, CM, PMA, ...).  We have
- * "right of first refusal": we can answer the MAD ourselves
- * (IB_MAD_RESULT_SUCCESS | IB_MAD_RESULT_REPLY), consume it
- * silently (... | IB_MAD_RESULT_CONSUMED), or ignore it
- * (IB_MAD_RESULT_SUCCESS without REPLY) and let any registered
- * userspace agent (opensm via ib_umad, etc) handle it.
+ * and QP1 (GSI -- everything else: SA, CM, PMA, ...).
  *
- * In I5a we stub the responder: return IB_MAD_RESULT_SUCCESS for
- * everything, no reply.  This is enough to:
+ * I5b implements GET responders for the SMP attributes opensm /
+ * smpquery / ibnetdiscover poll during topology discovery.  SET
+ * handlers + directed-route SMPs land in I5c; PMA (Performance
+ * Management) lands in I5g.
  *
- *   1. let ib_register_mad_agent() succeed against this device,
- *      because the agent registration path checks process_mad !=
- *      NULL before opening the MAD port for the device
- *   2. expose /dev/infiniband/umad<N> + issm<N> char devices
- *      so userspace MAD tools (sminfo, smpquery, opensm) can
- *      attach and start sending MADs at us
- *   3. drop SM probes silently rather than NAKing them, which
- *      keeps the SM polling loop from going into a fast retry
- *      storm against a non-responsive port
- *
- * Real GET handlers (NodeInfo, PortInfo, ...) land in I5b.
+ * Return value contract (drivers/infiniband/core/mad.c):
+ *   IB_MAD_RESULT_SUCCESS                       - acknowledged, no reply
+ *   IB_MAD_RESULT_SUCCESS | IB_MAD_RESULT_REPLY - filled out_mad, please send
+ *   IB_MAD_RESULT_FAILURE                       - malformed / refuse
  */
 static int cnuas_process_mad(struct ib_device *ibdev, int mad_flags,
 			      u32 port_num, const struct ib_wc *in_wc,
@@ -467,23 +651,74 @@ static int cnuas_process_mad(struct ib_device *ibdev, int mad_flags,
 			      size_t *out_mad_size,
 			      u16 *out_mad_pkey_index)
 {
-	(void)ibdev;
+	struct cnuas_dev *dev = to_cnuas_dev(ibdev);
+	const struct ib_smp *in_smp = (const struct ib_smp *)in_mad;
+	struct ib_smp *out_smp = (struct ib_smp *)out_mad;
+	u8 method;
+
 	(void)mad_flags;
-	(void)port_num;
 	(void)in_wc;
 	(void)in_grh;
-	(void)in_mad;
-	(void)out_mad;
-	(void)out_mad_size;
 	(void)out_mad_pkey_index;
 
-	/* Stub: acknowledge receipt without replying.  The MAD
-	 * agent stack treats this as "we handled it; no response
-	 * needed" so the SM won't retry the query; it'll just
-	 * record us as a silent peer.  Real attribute responders
-	 * land in I5b (GET) and I5c (SET + directed-route).
+	if (in_mad->mad_hdr.mgmt_class != IB_MGMT_CLASS_SUBN_LID_ROUTED &&
+	    in_mad->mad_hdr.mgmt_class != IB_MGMT_CLASS_SUBN_DIRECTED_ROUTE)
+		return IB_MAD_RESULT_SUCCESS;
+
+	method = in_mad->mad_hdr.method;
+
+	/* I5b scope: respond only to GET.  SET handlers land in I5c;
+	 * any other method is consumed silently for now to avoid
+	 * spamming opensm with retries.
 	 */
-	return IB_MAD_RESULT_SUCCESS;
+	if (method != IB_MGMT_METHOD_GET)
+		return IB_MAD_RESULT_SUCCESS;
+
+	/* Copy the request into the response and flip the method.
+	 * IBA: GetResp shares the same MAD header layout as the
+	 * GET request, with method = GET_RESP (0x81) and the
+	 * attribute payload now filled in.  Any reserved bytes the
+	 * caller might inspect (TID, attr_mod, dr_slid, dr_dlid)
+	 * MUST round-trip unchanged.
+	 */
+	memcpy(out_smp, in_smp, sizeof(*out_smp));
+	out_smp->method = IB_MGMT_METHOD_GET_RESP;
+	out_smp->status = 0;
+
+	if (out_mad_size)
+		*out_mad_size = sizeof(*out_mad);
+
+	switch (in_mad->mad_hdr.attr_id) {
+	case IB_SMP_ATTR_NODE_DESC:
+		cnuas_sma_handle_node_desc(dev, out_smp);
+		break;
+	case IB_SMP_ATTR_NODE_INFO:
+		cnuas_sma_handle_node_info(dev, port_num, out_smp);
+		break;
+	case IB_SMP_ATTR_PORT_INFO:
+		cnuas_sma_handle_port_info(dev, port_num, out_smp);
+		break;
+	case IB_SMP_ATTR_PKEY_TABLE:
+		cnuas_sma_handle_pkey_table(out_smp);
+		break;
+	case IB_SMP_ATTR_GUID_INFO:
+		cnuas_sma_handle_guid_info(dev, out_smp);
+		break;
+	case IB_SMP_ATTR_SL_TO_VL_TABLE:
+		cnuas_sma_handle_sl_to_vl(out_smp);
+		break;
+	case IB_SMP_ATTR_VL_ARB_TABLE:
+		cnuas_sma_handle_vl_arb_table(out_smp);
+		break;
+	default:
+		/* Attribute we don't implement.  Acknowledge receipt
+		 * without replying so the SM treats us as "responded
+		 * but with no data" rather than retrying forever.
+		 */
+		return IB_MAD_RESULT_SUCCESS;
+	}
+
+	return IB_MAD_RESULT_SUCCESS | IB_MAD_RESULT_REPLY;
 }
 
 static int cnuas_alloc_ucontext(struct ib_ucontext *ibctx,
@@ -5050,6 +5285,14 @@ i3_done:
 	dev->ibdev.num_comp_vectors = 1;
 	dev->ibdev.node_guid = cpu_to_be64(dev->node_guid);
 	dev->ibdev.dev.parent = NULL;
+	/* Seed a human-readable node description.  Userspace tools
+	 * (smpquery, ibnetdiscover) display this verbatim and our
+	 * SMA NodeDescription GET handler (Phase I5b) just copies
+	 * it into the response.  Sysfs lets the admin override at
+	 * runtime via /sys/class/infiniband/<dev>/node_desc.
+	 */
+	strscpy(dev->ibdev.node_desc, "Cnuas RoCE-IB-vNIC",
+		sizeof(dev->ibdev.node_desc));
 
 	/*
 	 * Modern uverbs disables every write-style command whose bit
