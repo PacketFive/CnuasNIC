@@ -626,17 +626,114 @@ static void cnuas_sma_handle_vl_arb_table(struct ib_smp *smp)
 	memset(smp->data, 0, IB_SMP_DATA_SIZE);
 }
 
+/* ---- SET handlers (Phase I5c) ---------------------------------
+ *
+ * IBA Vol1 §14.2.4: every successful SET responds with the
+ * post-state attribute payload so the SM can confirm the write
+ * took.  Our SET handlers therefore mutate the device, then call
+ * the matching GET handler to fill out_smp->data with the new
+ * value.  Unsupported writes silently no-op and reply with the
+ * current state (treated by the SM as "applied with no change").
+ */
+
+static void cnuas_sma_set_node_desc(struct cnuas_dev *dev,
+				     const struct ib_smp *in_smp,
+				     struct ib_smp *out_smp)
+{
+	/* NodeDescription is a 64-byte ASCII string.  The SM is
+	 * allowed to overwrite it (rare; mostly a documentation
+	 * hook for admins) and we honour it so the SM-supplied
+	 * description shows up in /sys/class/infiniband/<dev>/node_desc.
+	 */
+	memcpy(dev->ibdev.node_desc, in_smp->data,
+	       IB_DEVICE_NODE_DESC_MAX);
+	/* Guarantee NUL termination -- the SM may send full
+	 * 64 bytes of non-NUL data.
+	 */
+	dev->ibdev.node_desc[IB_DEVICE_NODE_DESC_MAX - 1] = '\0';
+	cnuas_sma_handle_node_desc(dev, out_smp);
+}
+
+static void cnuas_sma_set_port_info(struct cnuas_dev *dev,
+				     u32 port_num,
+				     const struct ib_smp *in_smp,
+				     struct ib_smp *out_smp)
+{
+	const struct ib_port_info *in_pi =
+		(const struct ib_port_info *)in_smp->data;
+	u16 new_lid = be16_to_cpu(in_pi->lid);
+
+	/* IBA C14-15: SM may program our LID through SET PortInfo.
+	 * Zero is the "no change" sentinel some SMs use for the
+	 * pre-discovery probe; only apply non-zero values.
+	 *
+	 * 0xffff is the permissive-LID and never a valid unicast
+	 * assignment; reject it.
+	 */
+	if (new_lid != 0 && new_lid != 0xffff) {
+		if (dev->lid != new_lid) {
+			pr_info("cnuas_ib: SM assigned LID %u (was %u) on port %u\n",
+				new_lid, dev->lid, port_num);
+			dev->lid = new_lid;
+		}
+	}
+
+	/* Other PortInfo fields (mkey, sm_lid, cap_mask write bits,
+	 * link_width_enabled, linkspeed_enabled) are mostly knobs we
+	 * don't honour today -- our wire speeds are fixed by the
+	 * software emulator.  Accept them silently; the GET response
+	 * below reports our current state, which the SM treats as
+	 * "we tried; this is what we got".
+	 */
+
+	cnuas_sma_handle_port_info(dev, port_num, out_smp);
+}
+
 /*
- * process_mad (Phase I5a + I5b of cnuasnic-ib).
+ * Directed-route SMP path advance (Phase I5c).
+ *
+ * IBA Vol1 §14.2.2: every DR-SMP carries a 64-entry initial_path
+ * array of port numbers describing the hop-by-hop route from the
+ * SM to the destination, plus a 1-byte hop_ptr (current position)
+ * and hop_cnt (total hop count).  When a hop arrives:
+ *
+ *   * Outbound (D bit clear in status): the receiver checks that
+ *     it is the destination by hop_ptr == hop_cnt + 1 (we are
+ *     past the last entry).  If we're not the destination, the
+ *     port number at initial_path[hop_ptr] tells us where to
+ *     forward; advance hop_ptr by one and send out that port.
+ *
+ *   * Return (D bit set): we are walking the return_path array
+ *     in reverse on the way back to the SM; we don't generate
+ *     these as a CA, only switches do.
+ *
+ * A CA terminates the path: it's always the last hop, so it just
+ * needs to validate "we're at the end" and process the SMP as if
+ * it were a LID-routed one.  If validation fails we silently
+ * drop -- a malformed DR-SMP is not the SM's fault, it's a
+ * topology drift the SM will re-discover on the next sweep.
+ */
+static bool cnuas_dr_smp_terminates_here(const struct ib_smp *smp)
+{
+	/* A CA is always the last hop of an outbound DR-SMP, so
+	 * hop_ptr should equal hop_cnt by the time we receive it.
+	 * (mlx4 / hns_roce use the same single-bound check.)
+	 */
+	return smp->hop_ptr == smp->hop_cnt;
+}
+
+/*
+ * process_mad (Phases I5a + I5b + I5c of cnuasnic-ib).
  *
  * ib_core's MAD subsystem hands us every MAD it receives on QP0
  * (SMI -- IB_MGMT_CLASS_SUBN_LID_ROUTED / SUBN_DIRECTED_ROUTE)
  * and QP1 (GSI -- everything else: SA, CM, PMA, ...).
  *
- * I5b implements GET responders for the SMP attributes opensm /
- * smpquery / ibnetdiscover poll during topology discovery.  SET
- * handlers + directed-route SMPs land in I5c; PMA (Performance
- * Management) lands in I5g.
+ * I5b added GET responders for NodeDescription, NodeInfo,
+ * PortInfo, PKeyTable, GUIDInfo, SLtoVL, VLArbTable.
+ * I5c adds SET handlers (PortInfo for SM-driven LID assignment,
+ * NodeDescription for admin override) and accepts directed-route
+ * SMPs that terminate at this CA.
  *
  * Return value contract (drivers/infiniband/core/mad.c):
  *   IB_MAD_RESULT_SUCCESS                       - acknowledged, no reply
@@ -654,54 +751,84 @@ static int cnuas_process_mad(struct ib_device *ibdev, int mad_flags,
 	struct cnuas_dev *dev = to_cnuas_dev(ibdev);
 	const struct ib_smp *in_smp = (const struct ib_smp *)in_mad;
 	struct ib_smp *out_smp = (struct ib_smp *)out_mad;
-	u8 method;
+	u8 method, mgmt_class;
+	bool is_dr;
 
 	(void)mad_flags;
 	(void)in_wc;
 	(void)in_grh;
 	(void)out_mad_pkey_index;
 
-	if (in_mad->mad_hdr.mgmt_class != IB_MGMT_CLASS_SUBN_LID_ROUTED &&
-	    in_mad->mad_hdr.mgmt_class != IB_MGMT_CLASS_SUBN_DIRECTED_ROUTE)
+	mgmt_class = in_mad->mad_hdr.mgmt_class;
+	if (mgmt_class != IB_MGMT_CLASS_SUBN_LID_ROUTED &&
+	    mgmt_class != IB_MGMT_CLASS_SUBN_DIRECTED_ROUTE)
+		return IB_MAD_RESULT_SUCCESS;
+
+	is_dr = (mgmt_class == IB_MGMT_CLASS_SUBN_DIRECTED_ROUTE);
+
+	/* DR-SMP validation: we must be the terminal hop.  If a
+	 * switch forwarded us a DR-SMP that's still in transit we
+	 * silently drop it (we're a CA; we don't have a forwarding
+	 * table to relay further).
+	 */
+	if (is_dr && !cnuas_dr_smp_terminates_here(in_smp))
 		return IB_MAD_RESULT_SUCCESS;
 
 	method = in_mad->mad_hdr.method;
-
-	/* I5b scope: respond only to GET.  SET handlers land in I5c;
-	 * any other method is consumed silently for now to avoid
-	 * spamming opensm with retries.
-	 */
-	if (method != IB_MGMT_METHOD_GET)
+	if (method != IB_MGMT_METHOD_GET && method != IB_MGMT_METHOD_SET)
 		return IB_MAD_RESULT_SUCCESS;
 
-	/* Copy the request into the response and flip the method.
-	 * IBA: GetResp shares the same MAD header layout as the
-	 * GET request, with method = GET_RESP (0x81) and the
-	 * attribute payload now filled in.  Any reserved bytes the
-	 * caller might inspect (TID, attr_mod, dr_slid, dr_dlid)
-	 * MUST round-trip unchanged.
+	/* Copy header + reserved bytes verbatim into the response,
+	 * then flip method to GET_RESP (IBA: SET also returns
+	 * GET_RESP carrying the post-set state).  Reserved bytes
+	 * (TID, attr_mod, dr_slid, dr_dlid, initial_path,
+	 * return_path) MUST round-trip unchanged.
 	 */
 	memcpy(out_smp, in_smp, sizeof(*out_smp));
 	out_smp->method = IB_MGMT_METHOD_GET_RESP;
 	out_smp->status = 0;
+	/* For DR-SMPs the D bit flips on the way back; ib_core's
+	 * agent_send_response handles that for us.  hop_ptr also
+	 * resets on the return; same.
+	 */
 
 	if (out_mad_size)
 		*out_mad_size = sizeof(*out_mad);
 
 	switch (in_mad->mad_hdr.attr_id) {
 	case IB_SMP_ATTR_NODE_DESC:
-		cnuas_sma_handle_node_desc(dev, out_smp);
+		if (method == IB_MGMT_METHOD_SET)
+			cnuas_sma_set_node_desc(dev, in_smp, out_smp);
+		else
+			cnuas_sma_handle_node_desc(dev, out_smp);
 		break;
 	case IB_SMP_ATTR_NODE_INFO:
+		/* IBA: NodeInfo is GET-only (the SM cannot rewrite
+		 * our identity).  SET requests on it are a protocol
+		 * error; we just echo current state and let the SM
+		 * notice the unchanged data.
+		 */
 		cnuas_sma_handle_node_info(dev, port_num, out_smp);
 		break;
 	case IB_SMP_ATTR_PORT_INFO:
-		cnuas_sma_handle_port_info(dev, port_num, out_smp);
+		if (method == IB_MGMT_METHOD_SET)
+			cnuas_sma_set_port_info(dev, port_num, in_smp,
+						 out_smp);
+		else
+			cnuas_sma_handle_port_info(dev, port_num, out_smp);
 		break;
 	case IB_SMP_ATTR_PKEY_TABLE:
+		/* SET PKeyTable would let the SM partition us; we
+		 * only support the default-partition 0xFFFF, so any
+		 * SET just echoes the current single-entry table.
+		 */
 		cnuas_sma_handle_pkey_table(out_smp);
 		break;
 	case IB_SMP_ATTR_GUID_INFO:
+		/* SET GUIDInfo would let the SM add additional port
+		 * GUIDs (alias GIDs); single-GUID port for now, so
+		 * SET is a no-op.
+		 */
 		cnuas_sma_handle_guid_info(dev, out_smp);
 		break;
 	case IB_SMP_ATTR_SL_TO_VL_TABLE:
@@ -711,10 +838,6 @@ static int cnuas_process_mad(struct ib_device *ibdev, int mad_flags,
 		cnuas_sma_handle_vl_arb_table(out_smp);
 		break;
 	default:
-		/* Attribute we don't implement.  Acknowledge receipt
-		 * without replying so the SM treats us as "responded
-		 * but with no data" rather than retrying forever.
-		 */
 		return IB_MAD_RESULT_SUCCESS;
 	}
 
