@@ -4495,14 +4495,17 @@ static void cnuas_rx_deliver_ud(struct cnuas_qp *qp,
 static void cnuas_rx_handle_ud(struct cnuas_dev *dev,
 				const struct sk_buff *skb,
 				const struct cnuas_bth *bth,
-				const u8 *payload, size_t payload_len)
+				const u8 *payload, size_t payload_len,
+				bool native_ib)
 {
-	const struct ethhdr *eth;
-	const struct iphdr *iph;
+	const struct ethhdr *eth = NULL;
+	const struct iphdr *iph = NULL;
 	const struct cnuas_deth *deth;
 	u32 dqpn, src_qp, qkey;
 	bool wants_imm = (bth->opcode == CNUAS_OP_UD_SEND_ONLY_IMM);
 	size_t deth_off;
+	__be32 src_ip = 0, dst_ip = 0;
+	u8 tos = 0, ttl = 0;
 
 	if (payload_len < CNUAS_DETH_LEN)
 		return;
@@ -4515,8 +4518,20 @@ static void cnuas_rx_handle_ud(struct cnuas_dev *dev,
 	src_qp = cnuas_deth_get_src_qp(deth);
 	qkey = cnuas_deth_get_qkey(deth);
 
-	eth = (const struct ethhdr *)skb->data;
-	iph = (const struct iphdr *)(skb->data + ETH_HLEN);
+	/* Native-IB frames start with LRH (no Ethernet/IP) so the
+	 * eth/iph pointers are meaningless; the synthesized GRH the
+	 * consumer sees has zero src/dst -- harmless for SMI/GSI
+	 * MADs which carry their own routing in the SMP header.  See
+	 * I5e (in-switch SM).
+	 */
+	if (!native_ib) {
+		eth = (const struct ethhdr *)skb->data;
+		iph = (const struct iphdr *)(skb->data + ETH_HLEN);
+		src_ip = iph->saddr;
+		dst_ip = iph->daddr;
+		tos    = iph->tos;
+		ttl    = iph->ttl;
+	}
 
 	(void)deth_off;
 
@@ -4524,8 +4539,10 @@ static void cnuas_rx_handle_ud(struct cnuas_dev *dev,
 	 * a group MAC; walk dev->mcast_list under RCU and deliver to
 	 * every QP whose stored dmac matches.  Unicast UD takes the
 	 * else branch and goes through the per-QP hash.
+	 * Multicast is RoCEv2-only (mac lookup); skip on native IB.
 	 */
-	if (dqpn == CNUAS_UD_MCAST_DQPN && (eth->h_dest[0] & 1)) {
+	if (!native_ib && dqpn == CNUAS_UD_MCAST_DQPN
+	    && (eth->h_dest[0] & 1)) {
 		struct cnuas_mcast *m;
 
 		rcu_read_lock();
@@ -4550,8 +4567,8 @@ static void cnuas_rx_handle_ud(struct cnuas_dev *dev,
 					break;
 				cnuas_rx_deliver_ud(cur, payload,
 						     payload_len, src_qp,
-						     iph->saddr, iph->daddr,
-						     iph->tos, iph->ttl,
+						     src_ip, dst_ip,
+						     tos, ttl,
 						     wants_imm);
 				break;
 			}
@@ -4560,7 +4577,11 @@ static void cnuas_rx_handle_ud(struct cnuas_dev *dev,
 		return;
 	}
 
-	/* Unicast UD: walk the standard qp hash. */
+	/* Unicast UD: walk the standard qp hash.  SMI (QPN 0) and
+	 * GSI (QPN 1) flow here too -- ib_core creates them as
+	 * QPT_SMI / QPT_GSI, not QPT_UD, so the type filter accepts
+	 * both.  Q_Key is enforced for UD only; SMI/GSI carry
+	 * fixed-magic q_keys that ib_core sets per IBA. */
 	rcu_read_lock();
 	{
 		struct cnuas_qp *cur;
@@ -4570,16 +4591,19 @@ static void cnuas_rx_handle_ud(struct cnuas_dev *dev,
 		hlist_for_each_entry_rcu(cur, bucket, hash_node) {
 			if (cur->qp_num != dqpn)
 				continue;
-			if (cur->qp_type != IB_QPT_UD)
+			if (cur->qp_type != IB_QPT_UD &&
+			    cur->qp_type != IB_QPT_SMI &&
+			    cur->qp_type != IB_QPT_GSI)
 				break;
 			if (cur->state != CNUAS_QP_STATE_RTR &&
 			    cur->state != CNUAS_QP_STATE_RTS)
 				break;
-			if (cur->qkey && qkey != cur->qkey)
+			if (cur->qp_type == IB_QPT_UD &&
+			    cur->qkey && qkey != cur->qkey)
 				break;
 			cnuas_rx_deliver_ud(cur, payload, payload_len,
-					     src_qp, iph->saddr, iph->daddr,
-					     iph->tos, iph->ttl, wants_imm);
+					     src_qp, src_ip, dst_ip,
+					     tos, ttl, wants_imm);
 			break;
 		}
 	}
@@ -4763,12 +4787,17 @@ static int cnuas_ib_rx_dispatch(struct cnuas_dev *dev,
 	if (bth_off + CNUAS_BTH_LEN + CNUAS_ICRC_LEN > pktlen_bytes)
 		return NOTIFY_DONE;
 
-	/* Reject frames addressed to someone else.  Our LID is fixed
-	 * at dev->lid (1) today; multi-LID + LMC will land alongside
-	 * the SMA work in I5.
+	/* Accept frames addressed to our LID OR the permissive LID
+	 * (0xffff, IB_LID_PERMISSIVE).  Permissive is used by SM
+	 * directed-route SMPs before a LID has been assigned -- if we
+	 * dropped it we could never receive the very probe that's
+	 * about to give us our LID.  See I5e (in-switch SM).
 	 */
-	if (cnuas_lrh_get_dlid(lrh) != dev->lid)
-		return NOTIFY_DONE;
+	{
+		u16 dlid = cnuas_lrh_get_dlid(lrh);
+		if (dlid != dev->lid && dlid != 0xffff)
+			return NOTIFY_DONE;
+	}
 
 	bth = (const struct cnuas_bth *)(skb->data + bth_off);
 	dqpn = cnuas_bth_get_dqpn(bth);
@@ -4796,7 +4825,8 @@ static int cnuas_ib_rx_dispatch(struct cnuas_dev *dev,
 	 * to UD without re-touching this dispatcher.
 	 */
 	if (cnuas_op_is_ud_send(opcode)) {
-		cnuas_rx_handle_ud(dev, skb, bth, payload, payload_len);
+		cnuas_rx_handle_ud(dev, skb, bth, payload, payload_len,
+				    /*native_ib=*/true);
 		return NOTIFY_STOP;
 	}
 
@@ -4959,7 +4989,8 @@ static int cnuas_rocev2_rx(struct notifier_block *nb,
 	 * lookup below.
 	 */
 	if (cnuas_op_is_ud_send(opcode)) {
-		cnuas_rx_handle_ud(dev, skb, bth, payload, payload_len);
+		cnuas_rx_handle_ud(dev, skb, bth, payload, payload_len,
+				    /*native_ib=*/false);
 		dev_kfree_skb_any(skb);
 		ev->consumed = 1;
 		return NOTIFY_STOP;
