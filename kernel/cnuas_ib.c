@@ -1579,7 +1579,7 @@ static int cnuas_qp_enqueue_unacked(struct cnuas_qp *qp,
  */
 static void cnuas_qp_retransmit_timer_fn(struct timer_list *t)
 {
-	struct cnuas_qp *qp = from_timer(qp, t, retry_timer);
+	struct cnuas_qp *qp = timer_container_of(qp, t, retry_timer);
 	struct cnuas_unacked_wr *u;
 	unsigned long flags;
 	bool exhausted = false;
