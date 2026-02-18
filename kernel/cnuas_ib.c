@@ -5054,7 +5054,8 @@ static struct notifier_block cnuas_rocev2_rx_nb = {
 
 static struct ib_mr *cnuas_reg_user_mr(struct ib_pd *ibpd, u64 start,
 					u64 length, u64 virt_addr,
-					int access, struct ib_udata *udata)
+					int access, struct ib_dmah *dmah,
+					struct ib_udata *udata)
 {
 	struct cnuas_dev *dev = to_cnuas_dev(ibpd->device);
 	struct cnuas_mr *mr;
