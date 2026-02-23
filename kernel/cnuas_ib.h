@@ -4,9 +4,14 @@
 #include <rdma/ib_verbs.h>
 #include <rdma/ib_user_verbs.h>
 #include <rdma/ib_pack.h>
+#include <linux/dma-buf.h>
 #include <linux/if_ether.h>
+#include <linux/iosys-map.h>
 #include <linux/list.h>
 #include <linux/hash.h>
+#include <linux/kref.h>
+#include <linux/rcupdate.h>
+#include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <linux/timer.h>
 #include <linux/atomic.h>
@@ -117,6 +122,8 @@ struct cnuas_mcast {
 	u8 dmac[ETH_ALEN];	/* resolved from mgid for fast RX match */
 };
 
+struct cnuas_mr;
+
 struct cnuas_ucontext {
 	struct ib_ucontext ibucontext;
 };
@@ -173,15 +180,21 @@ enum cnuas_qp_state {
 
 /*
  * Receive Work Queue Entry.  Pins one user buffer (described by
- * a sub-range of an MR's ib_umem) plus the wr_id reported back in
- * the completion.  Phase H2 supports exactly one SGE per WQE; the
+ * a sub-range of an MR) plus the wr_id reported back in the
+ * completion.  Phase H2 supports exactly one SGE per WQE; the
  * vast majority of consumers (rxe, libibverbs samples, perftest)
  * fit in that envelope.  Phase H3 will widen this if needed.
+ *
+ * The slot owns a reference on the MR for as long as it is armed,
+ * so a consumer that deregisters while receives are outstanding
+ * cannot pull the backing out from under the RX path.  Ownership
+ * of that reference transfers to the caller on
+ * cnuas_qp_recv_commit(); cnuas_qp_recv_bail() leaves it here.
  */
 struct cnuas_recv_wqe {
 	u64 wr_id;
-	struct ib_umem *umem;	/* shared with the MR, not owned */
-	u64 mr_offset;		/* offset into umem in bytes      */
+	struct cnuas_mr *mr;	/* reference held while used != 0 */
+	u64 mr_offset;		/* offset into the MR in bytes    */
 	u32 length;
 	u8  used;
 };
@@ -249,7 +262,8 @@ struct cnuas_read_inflight {
 	u8 kind;			/* enum cnuas_inflight_kind */
 	u32 psn;		/* PSN of the request we sent */
 	u64 wr_id;		/* wr_id to report in the completion */
-	struct ib_umem *umem;	/* landing buffer (shared w/ caller MR) */
+	struct cnuas_mr *mr;	/* landing buffer; reference held
+				 * while valid */
 	u64 mr_offset;
 	u32 length;		/* total bytes expected */
 	u32 received;		/* bytes copied so far across RESP_* */
@@ -366,9 +380,11 @@ struct cnuas_qp {
 		u64 wr_id;
 		/* WRITE only: */
 		u32 rkey;
-		/* Common (resolved at FIRST, valid through LAST): */
-		struct ib_umem *umem;
-		u64 base_mr_offset;    /* where the message lands in the umem */
+		/* Common (resolved at FIRST, valid through LAST).  The
+		 * reference is held for the whole assembly window and
+		 * dropped when the message completes or aborts. */
+		struct cnuas_mr *mr;
+		u64 base_mr_offset;    /* where the message lands in the MR */
 		u32 expected_total;    /* total bytes (RETH for WRITE,
 				        * recv WQE length for SEND) */
 		u32 received;          /* bytes copied so far */
@@ -406,16 +422,80 @@ struct cnuas_qp {
 	struct cnuas_srq *srq;
 };
 
+/*
+ * Memory region.
+ *
+ * Two backings, one interface.
+ *
+ *   CNUAS_MR_UMEM    an ordinary ib_umem over pinned host pages.
+ *                    Data movement is sg_pcopy_{to,from}_buffer over
+ *                    the umem scatterlist.
+ *
+ *   CNUAS_MR_DMABUF  a dma-buf imported from a peer exporter --
+ *                    in practice CnuasGPU's BAR1 peer-memory export.
+ *                    The bytes are device MMIO, so the mapping is an
+ *                    iosys_map tagged is_iomem and data movement is
+ *                    iosys_map_memcpy_{to,from} (memcpy_toio/fromio).
+ *
+ * Nothing outside cnuas_mr_read() / cnuas_mr_write() /
+ * cnuas_mr_atomic() may look at either field: that is the whole
+ * point of the split. A peer MR must never be handed to code that
+ * assumes mr->umem is non-NULL, and BAR MMIO must never be treated
+ * as ordinary pinned RAM.
+ *
+ * Lifetime: refcounted, because posted receive WQEs and in-flight
+ * RDMA READ / atomic slots hold on to an MR long after the verb that
+ * referenced it returned. ib_dereg_mr() only drops the consumer's
+ * reference and unpublishes the key; the backing goes away when the
+ * last WQE that named it has drained. Teardown (ib_umem_release,
+ * dma_buf_vunmap, dma_buf_put) sleeps and the last put can happen in
+ * the RX softirq, so it is bounced through a work item, and the
+ * struct itself is freed by RCU so lookups can safely race an erase.
+ */
+enum cnuas_mr_kind {
+	CNUAS_MR_UMEM = 0,
+	CNUAS_MR_DMABUF,
+};
+
 struct cnuas_mr {
 	struct ib_mr ibmr;
+	struct kref ref;
+	struct rcu_head rcu;
+	struct work_struct release_work;
+	struct cnuas_dev *dev;
+
+	enum cnuas_mr_kind kind;
+
+	/* CNUAS_MR_UMEM */
 	struct ib_umem *umem;
+
+	/* CNUAS_MR_DMABUF */
+	struct dma_buf *dmabuf;
+	struct iosys_map map;		/* vmapped for the MR's lifetime */
+	u64 dmabuf_offset;		/* MR byte 0 within the dma-buf   */
+	bool vmapped;
+	bool cpu_access;		/* dma_buf_begin_cpu_access held  */
+	enum dma_data_direction cpu_dir;	/* direction it was taken in */
+	/* The exporter refused CPU access in a writing direction, so
+	 * the window is read-only.  dma-buf has no read-only vmap;
+	 * honouring that refusal is the importer's job and this flag
+	 * is how the data path does it.
+	 */
+	bool read_only;
+
 	u64 iova;
 	u64 length;
 	u32 lkey;
 	u32 rkey;
-};
 
-/*
+	/* IB_ACCESS_* as registered.  The host MR path used to drop
+	 * these on the floor; every remote and local operation now
+	 * checks them, so a REMOTE_READ-only region cannot be written
+	 * by a peer and a region without LOCAL_WRITE cannot land a
+	 * receive.
+	 */
+	int access_flags;
+};/*
  * Shared Receive Queue.  IBA semantics: a single recv ring that
  * multiple QPs (within the same PD) draw incoming SEND payloads
  * from.  Without SRQ each QP has its own dedicated recv_ring, so

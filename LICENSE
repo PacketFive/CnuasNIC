@@ -14,8 +14,12 @@ for convenience only.
 * userspace/ — Standalone libcnuas.so verbs provider.
   SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 
+* kernel/PEERMEM.md, README.md — Documentation.
+  SPDX-License-Identifier: CC-BY-4.0
+
 * qemu/ — git submodule pointing to PacketFive/qemu (GPL-2.0-or-later).
 
 Full text:
   - https://www.gnu.org/licenses/gpl-2.0.html
   - https://opensource.org/license/mit
+  - https://creativecommons.org/licenses/by/4.0/legalcode

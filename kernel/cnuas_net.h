@@ -11,6 +11,8 @@
 
 #define CNUAS_MMIO_SIZE     4096
 #define CNUAS_MAX_FRAME     9216
+/* BAR0 register window; lost in the Hi* -> Cnuas* rename. */
+#define CNUAS_MMIO_SIZE     4096
 
 #define REG_TX_ADDR_LO       0x00
 #define REG_TX_ADDR_HI       0x04

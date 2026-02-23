@@ -23,6 +23,7 @@ See `cnuas-abi.h` for the kernel-userspace ABI shared with rdma-core.
 | Path | Description |
 |---|---|
 | `kernel/` | Linux kernel modules (`cnuas_net.ko`, `cnuas_ib.ko`) |
+| `kernel/PEERMEM.md` | dma-buf peer-memory design: how `reg_user_mr_dmabuf` lets an MR name another device's BAR |
 | `rdma-core/` | rdma-core provider (drop-in for the upstream `rdma-core` source tree) |
 | `userspace/` | Standalone `libcnuas.so` (verbs provider built without the rdma-core tree) |
 | `qemu/` | Submodule: [PacketFive/qemu](https://github.com/PacketFive/qemu) — host-side virtual NIC device |
