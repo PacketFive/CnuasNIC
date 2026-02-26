@@ -229,6 +229,392 @@ MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("PacketFive / Project Cnuas");
 MODULE_DESCRIPTION("Cnuas RoCE-IB-vNIC RDMA driver");
 MODULE_VERSION(CNUAS_IB_DRV_VERSION);
+MODULE_IMPORT_NS("DMA_BUF");
+
+/* ---- MR backing (cnuasnic-peermem) ------------------------------------
+ *
+ * Every byte this driver moves in or out of consumer memory goes
+ * through cnuas_mr_read() / cnuas_mr_write() / cnuas_mr_atomic().
+ * That is not tidiness for its own sake: an MR is either an ordinary
+ * ib_umem over pinned host pages or a dma-buf import whose bytes are
+ * a peer device's PCI BAR, and the two need different instructions.
+ * Host pages take sg_pcopy_*; BAR MMIO takes memcpy_toio/fromio via
+ * the iosys_map the exporter tagged is_iomem.  A direct
+ * mr->umem->sgt_append walk anywhere outside these helpers would
+ * either NULL-deref on a peer MR or, worse, treat device MMIO as
+ * ordinary RAM.
+ *
+ * Bounds are checked here too, once, in terms the caller cannot get
+ * wrong: an offset into the MR and a length.
+ */
+
+/*
+ * Serialises RC atomics against dma-buf-backed peer memory.
+ *
+ * Host-page MRs get true CPU atomics (cmpxchg / atomic64_fetch_add)
+ * on the kernel mapping.  Device MMIO has no such primitive from the
+ * CPU side -- an 8-byte BAR read-modify-write is three separate
+ * transactions -- so peer MRs are serialised driver-wide instead.
+ * That makes concurrent RDMA atomics against the same peer region
+ * correct with respect to each other, which is what IBA C9-104 needs
+ * from the responder; it does not and cannot serialise against the
+ * peer device mutating the same location on its own.
+ */
+static DEFINE_SPINLOCK(cnuas_peer_atomic_lock);
+
+/*
+ * Workqueue for deferred MR teardown.
+ *
+ * Private rather than system_unbound_wq so module exit can flush it:
+ * the work item runs this module's code, and a pending item at
+ * module_exit time would be a call into freed text.
+ */
+static struct workqueue_struct *cnuas_mr_wq;
+
+static void cnuas_mr_backing_teardown(struct cnuas_mr *mr)
+{
+	switch (mr->kind) {
+	case CNUAS_MR_UMEM:
+		if (mr->umem)
+			ib_umem_release(mr->umem);
+		mr->umem = NULL;
+		break;
+	case CNUAS_MR_DMABUF:
+		if (!mr->dmabuf)
+			break;
+		if (mr->cpu_access) {
+			dma_buf_end_cpu_access(mr->dmabuf, mr->cpu_dir);
+			mr->cpu_access = false;
+		}
+		if (mr->vmapped) {
+			dma_buf_vunmap_unlocked(mr->dmabuf, &mr->map);
+			mr->vmapped = false;
+		}
+		dma_buf_put(mr->dmabuf);
+		mr->dmabuf = NULL;
+		break;
+	}
+}
+
+static void cnuas_mr_release_work(struct work_struct *work)
+{
+	struct cnuas_mr *mr = container_of(work, struct cnuas_mr,
+					    release_work);
+
+	cnuas_mr_backing_teardown(mr);
+	/* RCU-free so a lookup that raced the xa_erase and is still
+	 * inside rcu_read_lock() sees a valid (zero-refcount) struct
+	 * rather than freed memory. */
+	kfree_rcu(mr, rcu);
+}
+
+static void cnuas_mr_kref_release(struct kref *ref)
+{
+	struct cnuas_mr *mr = container_of(ref, struct cnuas_mr, ref);
+
+	/* The final put routinely lands in the RX softirq (a recv WQE
+	 * draining, an inflight READ slot retiring) while the teardown
+	 * -- ib_umem_release, dma_buf_vunmap -- sleeps. */
+	queue_work(cnuas_mr_wq, &mr->release_work);
+}
+
+static inline struct cnuas_mr *cnuas_mr_get(struct cnuas_mr *mr)
+{
+	if (mr)
+		kref_get(&mr->ref);
+	return mr;
+}
+
+static inline void cnuas_mr_put(struct cnuas_mr *mr)
+{
+	if (mr)
+		kref_put(&mr->ref, cnuas_mr_kref_release);
+}
+
+/*
+ * Resolve a wire key to a referenced MR.
+ *
+ * kref_get_unless_zero() under rcu_read_lock() is what closes the
+ * window between xa_load() and the caller's first dereference: a
+ * concurrent ib_dereg_mr() erases the key and drops its reference,
+ * and we either win the race and hold a real reference or lose it
+ * and report the key as unknown.
+ */
+static struct cnuas_mr *cnuas_mr_get_by_key(struct cnuas_dev *dev, u32 key)
+{
+	struct cnuas_mr *mr;
+
+	if (!key)
+		return NULL;
+
+	rcu_read_lock();
+	mr = xa_load(&dev->mr_xa, key);
+	if (mr && !kref_get_unless_zero(&mr->ref))
+		mr = NULL;
+	rcu_read_unlock();
+
+	return mr;
+}
+
+static struct cnuas_mr *cnuas_mr_get_by_lkey(struct cnuas_dev *dev, u32 lkey)
+{
+	struct cnuas_mr *mr = cnuas_mr_get_by_key(dev, lkey);
+
+	if (mr && mr->lkey != lkey) {
+		cnuas_mr_put(mr);
+		return NULL;
+	}
+	return mr;
+}
+
+static struct cnuas_mr *cnuas_mr_get_by_rkey(struct cnuas_dev *dev, u32 rkey)
+{
+	struct cnuas_mr *mr = cnuas_mr_get_by_key(dev, rkey);
+
+	if (mr && mr->rkey != rkey) {
+		cnuas_mr_put(mr);
+		return NULL;
+	}
+	return mr;
+}
+
+static inline bool cnuas_mr_allows(const struct cnuas_mr *mr, int flags)
+{
+	return (mr->access_flags & flags) == flags;
+}
+
+/* Release a ring slot's MR reference and disarm it. */
+static void cnuas_recv_wqe_clear(struct cnuas_recv_wqe *slot)
+{
+	struct cnuas_mr *mr = slot->mr;
+
+	slot->mr = NULL;
+	slot->used = 0;
+	cnuas_mr_put(mr);
+}
+
+/*
+ * Abandon (or finish) a partially-assembled inbound message.
+ *
+ * The FIRST fragment took a reference on the landing MR and every
+ * MIDDLE/LAST reuses it, so every path out of the assembly window --
+ * completion, NAK, out-of-sequence, QP teardown -- has to come
+ * through here or the MR leaks.
+ */
+static void cnuas_rx_msg_reset(struct cnuas_qp *qp)
+{
+	struct cnuas_mr *mr = qp->rx_msg.mr;
+
+	qp->rx_msg.mr = NULL;
+	qp->rx_msg.active = false;
+	cnuas_mr_put(mr);
+}
+
+/*
+ * Release an in-flight READ / atomic slot's MR reference.  Caller
+ * holds qp->read_inflight_lock; the put itself is deferred work so
+ * doing it under the lock is fine.
+ */
+static void cnuas_read_inflight_clear(struct cnuas_read_inflight *slot)
+{
+	struct cnuas_mr *mr = slot->mr;
+
+	slot->mr = NULL;
+	slot->valid = false;
+	slot->kind = CNUAS_INFLIGHT_NONE;
+	cnuas_mr_put(mr);
+}
+
+/*
+ * Translate a consumer virtual address range into an MR-relative
+ * offset, rejecting anything that is not fully inside the region.
+ * Every SGE and every RETH goes through this.
+ */
+static int cnuas_mr_offset(const struct cnuas_mr *mr, u64 va, u64 len,
+			    u64 *out_off)
+{
+	u64 off;
+
+	if (!mr)
+		return -EINVAL;
+	if (va < mr->iova)
+		return -ERANGE;
+
+	off = va - mr->iova;
+	if (len > mr->length || off > mr->length - len)
+		return -ERANGE;
+
+	*out_off = off;
+	return 0;
+}
+
+static int cnuas_mr_range_ok(const struct cnuas_mr *mr, u64 off, size_t len)
+{
+	if (!mr)
+		return -EINVAL;
+	if (len > mr->length || off > mr->length - len)
+		return -ERANGE;
+	return 0;
+}
+
+/* Copy @len bytes out of @mr at @off into @dst. */
+static int cnuas_mr_read(const struct cnuas_mr *mr, u64 off, void *dst,
+			  size_t len)
+{
+	int rc = cnuas_mr_range_ok(mr, off, len);
+
+	if (rc)
+		return rc;
+	if (!len)
+		return 0;
+
+	switch (mr->kind) {
+	case CNUAS_MR_UMEM: {
+		struct scatterlist *sgl = mr->umem->sgt_append.sgt.sgl;
+		unsigned int nents = mr->umem->sgt_append.sgt.orig_nents;
+
+		if (sg_pcopy_to_buffer(sgl, nents, dst, len, off) != len)
+			return -EIO;
+		return 0;
+	}
+	case CNUAS_MR_DMABUF:
+		if (!mr->vmapped)
+			return -EIO;
+		iosys_map_memcpy_from(dst, &mr->map, mr->dmabuf_offset + off,
+				      len);
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/* Copy @len bytes from @src into @mr at @off. */
+static int cnuas_mr_write(const struct cnuas_mr *mr, u64 off, const void *src,
+			   size_t len)
+{
+	int rc = cnuas_mr_range_ok(mr, off, len);
+
+	if (rc)
+		return rc;
+	if (!len)
+		return 0;
+
+	switch (mr->kind) {
+	case CNUAS_MR_UMEM: {
+		struct scatterlist *sgl = mr->umem->sgt_append.sgt.sgl;
+		unsigned int nents = mr->umem->sgt_append.sgt.orig_nents;
+
+		if (sg_pcopy_from_buffer(sgl, nents, (void *)src, len, off) !=
+		    len)
+			return -EIO;
+		return 0;
+	}
+	case CNUAS_MR_DMABUF: {
+		struct iosys_map dst;
+
+		if (!mr->vmapped)
+			return -EIO;
+		if (mr->read_only)
+			return -EPERM;
+		/* iosys_map_memcpy_to takes a mutable map; the copy
+		 * does not modify it, so a stack copy keeps the MR's
+		 * own mapping const from this side. */
+		dst = mr->map;
+		iosys_map_memcpy_to(&dst, mr->dmabuf_offset + off, src, len);
+		return 0;
+	}
+	}
+	return -EINVAL;
+}
+
+/*
+ * Apply an 8-byte RC atomic at @off and return the pre-image.
+ *
+ * Host MRs get a genuine CPU atomic on the kmapped page.  dma-buf
+ * MRs get a read-modify-write under cnuas_peer_atomic_lock; see the
+ * comment on that lock for exactly what that does and does not
+ * guarantee.
+ */
+static int cnuas_mr_atomic(const struct cnuas_mr *mr, u64 off, bool cmp_swap,
+			    u64 compare, u64 swap_or_add, u64 *original)
+{
+	int rc = cnuas_mr_range_ok(mr, off, sizeof(u64));
+
+	if (rc)
+		return rc;
+	if (off & 7u)
+		return -EINVAL;
+
+	switch (mr->kind) {
+	case CNUAS_MR_UMEM: {
+		struct scatterlist *sgl = mr->umem->sgt_append.sgt.sgl;
+		unsigned int nents = mr->umem->sgt_append.sgt.orig_nents;
+		struct page *page = NULL;
+		unsigned int page_off = 0;
+		u64 cursor = 0;
+		u64 *target;
+		u8 *kbase;
+		unsigned int i;
+
+		for (i = 0; i < nents; i++) {
+			struct scatterlist *s = &sgl[i];
+			u64 sg_len = sg_dma_len(s) ?: s->length;
+
+			if (off < cursor + sg_len) {
+				page = sg_page(s);
+				page_off = s->offset +
+					   (unsigned int)(off - cursor);
+				break;
+			}
+			cursor += sg_len;
+		}
+		if (!page)
+			return -EFAULT;
+		/* IBA's 8-byte alignment rule keeps the target inside
+		 * one page on every page size we support; a sender
+		 * that straddles anyway is refused rather than
+		 * silently split. */
+		if (page_off > PAGE_SIZE - sizeof(u64))
+			return -EINVAL;
+
+		kbase = kmap_local_page(page);
+		target = (u64 *)(kbase + page_off);
+		if (cmp_swap)
+			*original = cmpxchg(target, compare, swap_or_add);
+		else
+			*original = (u64)atomic64_fetch_add(
+					(s64)swap_or_add,
+					(atomic64_t *)target);
+		kunmap_local(kbase);
+		return 0;
+	}
+	case CNUAS_MR_DMABUF: {
+		unsigned long flags;
+		u64 old, new;
+		int ret;
+
+		if (mr->read_only)
+			return -EPERM;
+
+		spin_lock_irqsave(&cnuas_peer_atomic_lock, flags);
+		ret = cnuas_mr_read(mr, off, &old, sizeof(old));
+		if (!ret) {
+			if (cmp_swap)
+				new = (old == compare) ? swap_or_add : old;
+			else
+				new = old + swap_or_add;
+			if (new != old)
+				ret = cnuas_mr_write(mr, off, &new,
+						      sizeof(new));
+		}
+		spin_unlock_irqrestore(&cnuas_peer_atomic_lock, flags);
+		if (ret)
+			return ret;
+		*original = old;
+		return 0;
+	}
+	}
+	return -EINVAL;
+}
 
 /*
  * Link-layer mode (Phase I1 of cnuasnic-ib).
