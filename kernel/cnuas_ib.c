@@ -192,8 +192,6 @@ static bool cnuas_validate_icrc(const struct sk_buff *skb,
  */
 static u8 cnuas_opcode_for_send_wr(const struct ib_send_wr *wr,
 				    enum ib_qp_type qp_type);
-static struct cnuas_mr *cnuas_mr_lookup_by_lkey(struct cnuas_qp *qp,
-						  u32 lkey);
 static void cnuas_qp_retransmit_timer_fn(struct timer_list *t);
 static void cnuas_qp_flush_unacked(struct cnuas_qp *qp,
 				    enum ib_wc_status status);
@@ -207,7 +205,7 @@ static int cnuas_register_atomic_inflight(struct cnuas_qp *qp,
 					   u32 psn, u8 kind);
 static int cnuas_send_read_resp(struct cnuas_qp *qp,
 				 u8 opcode, u32 resp_psn,
-				 struct ib_umem *umem, size_t mr_offset,
+				 const struct cnuas_mr *mr, u64 mr_offset,
 				 size_t chunk_len);
 static int cnuas_send_atomic_ack(struct cnuas_qp *qp, u32 req_psn,
 				  u64 original_value);
@@ -1804,8 +1802,6 @@ static u16 cnuas_udp_src_port(u32 src_qpn, u32 dest_qpn)
 
 static u8 cnuas_opcode_for_send_wr(const struct ib_send_wr *wr,
 				    enum ib_qp_type qp_type);
-static struct cnuas_mr *cnuas_mr_lookup_by_lkey(struct cnuas_qp *qp,
-						  u32 lkey);
 
 /* ----- RC reliability infrastructure (Phase H3) -------------------- */
 
@@ -2068,6 +2064,74 @@ static unsigned long cnuas_timeout_to_jiffies(u8 timeout)
 }
 
 /*
+ * Copy [sge_offset, sge_offset+chunk_len) out of the consumer's
+ * concatenated SGE list into @dst.
+ *
+ * Shared by the RoCEv2 and native-IB frame builders: the SGE walk is
+ * fabric-independent, and having exactly one copy of it means a peer
+ * MR behaves identically on both.  Each SGE resolves to a referenced
+ * MR, is bounds-checked against that MR, and moves through
+ * cnuas_mr_read(), so host-page and dma-buf backings are equally
+ * valid sources.
+ */
+static int cnuas_copy_sge_slice(struct cnuas_qp *qp,
+				 const struct ib_send_wr *wr,
+				 u32 sge_offset, u32 chunk_len,
+				 u8 *dst)
+{
+	u32 cursor = 0;
+	u32 remaining = chunk_len;
+	int i;
+
+	for (i = 0; i < wr->num_sge && remaining > 0; i++) {
+		const struct ib_sge *sge = &wr->sg_list[i];
+		struct cnuas_mr *mr;
+		u32 sge_end = cursor + sge->length;
+		u32 copy_from, copy_len;
+		u64 mr_off;
+		int rc;
+
+		if (sge_end <= sge_offset) {
+			/* SGE entirely before the slice. */
+			cursor = sge_end;
+			continue;
+		}
+		if (cursor >= sge_offset + chunk_len)
+			break;
+
+		/* Determine the [start, end) slice within THIS sge. */
+		copy_from = (cursor < sge_offset) ? (sge_offset - cursor) : 0;
+		copy_len = sge->length - copy_from;
+		if (copy_len > remaining)
+			copy_len = remaining;
+
+		mr = cnuas_mr_get_by_lkey(qp->dev, sge->lkey);
+		if (!mr)
+			return -EINVAL;
+
+		rc = cnuas_mr_offset(mr, sge->addr, sge->length, &mr_off);
+		if (!rc)
+			rc = cnuas_mr_read(mr, mr_off + copy_from, dst,
+					    copy_len);
+		cnuas_mr_put(mr);
+		if (rc)
+			return rc == -EIO ? -EIO : -EINVAL;
+
+		dst += copy_len;
+		remaining -= copy_len;
+		cursor = sge_end;
+	}
+
+	if (remaining != 0) {
+		/* SGE list shorter than the requested slice.  The caller
+		 * sizes its fragment loop off the SGE total, so this
+		 * only fires on a malformed WR. */
+		return -EINVAL;
+	}
+	return 0;
+}
+
+/*
  * Build a single RoCEv2 frame.
  *
  * Phase H5 (multi-packet) refactor: this function emits exactly one
@@ -2117,7 +2181,7 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 	u32 reth_len = include_reth ? CNUAS_RETH_LEN : 0;
 	u32 frame_len;
 	__be32 src_ip;
-	int i;
+	int ret;
 
 	if (chunk_len + reth_len + ETH_HLEN + sizeof(*iph) +
 	    sizeof(*udph) + CNUAS_BTH_LEN + CNUAS_ICRC_LEN >
@@ -2192,73 +2256,13 @@ static int cnuas_build_rocev2_skb(struct cnuas_qp *qp,
 		goto fill_icrc;
 
 	/* Copy [sge_offset, sge_offset+chunk_len) from the consumer's
-	 * concatenated SGE list into the payload area.  We walk the
-	 * SGEs once, skipping ones entirely before the slice and
-	 * partial-copying the ones that straddle.
+	 * concatenated SGE list into the payload area.
 	 */
 	payload = skb_put(skb, chunk_len);
-	{
-		u32 cursor = 0;       /* virtual offset into the concat */
-		u32 remaining = chunk_len;
-
-		for (i = 0; i < wr->num_sge && remaining > 0; i++) {
-			const struct ib_sge *sge = &wr->sg_list[i];
-			struct cnuas_mr *mr;
-			struct scatterlist *sgl;
-			unsigned int sgl_nents;
-			u32 sge_end = cursor + sge->length;
-			u32 copy_from, copy_len;
-			size_t mr_off;
-			int copied;
-
-			if (sge_end <= sge_offset) {
-				/* SGE entirely before the slice. */
-				cursor = sge_end;
-				continue;
-			}
-			if (cursor >= sge_offset + chunk_len)
-				break;
-
-			/* Determine the [start, end) slice within THIS sge. */
-			copy_from = (cursor < sge_offset) ?
-				    (sge_offset - cursor) : 0;
-			copy_len = sge->length - copy_from;
-			if (copy_len > remaining)
-				copy_len = remaining;
-
-			mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
-			if (!mr || !mr->umem) {
-				kfree_skb(skb);
-				return -EINVAL;
-			}
-			if (sge->addr < mr->iova ||
-			    sge->addr + sge->length >
-			    mr->iova + mr->length) {
-				kfree_skb(skb);
-				return -EINVAL;
-			}
-
-			mr_off = (sge->addr - mr->iova) + copy_from;
-			sgl = mr->umem->sgt_append.sgt.sgl;
-			sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
-			copied = sg_pcopy_to_buffer(sgl, sgl_nents, payload,
-						    copy_len, mr_off);
-			if (copied != copy_len) {
-				kfree_skb(skb);
-				return -EIO;
-			}
-			payload += copy_len;
-			remaining -= copy_len;
-			cursor = sge_end;
-		}
-		if (remaining != 0) {
-			/* SGE list shorter than requested slice;
-			 * caller should never hit this if it sized
-			 * the fragment loop off the SGE total.
-			 */
-			kfree_skb(skb);
-			return -EINVAL;
-		}
+	ret = cnuas_copy_sge_slice(qp, wr, sge_offset, chunk_len, payload);
+	if (ret) {
+		kfree_skb(skb);
+		return ret;
 	}
 
 fill_icrc:
@@ -2322,7 +2326,6 @@ static int cnuas_build_ib_skb(struct cnuas_qp *qp,
 	u32 frame_len;		/* including trailing VCRC */
 	u8 pad_cnt;
 	u32 padded_chunk;
-	int i;
 
 	/*
 	 * Pad payload up to 4-byte alignment so the wire frame is a
@@ -2381,67 +2384,17 @@ static int cnuas_build_ib_skb(struct cnuas_qp *qp,
 
 	/*
 	 * Copy [sge_offset, sge_offset+chunk_len) from the consumer's
-	 * concatenated SGE list into the payload area.  Same logic
-	 * as cnuas_build_rocev2_skb -- the SGE walk is fabric-
-	 * independent.  Hoisting it into a shared helper is left as
-	 * a future cleanup once both paths are fully wired (I4).
+	 * concatenated SGE list into the payload area, through the
+	 * same fabric-independent helper the RoCEv2 builder uses.
 	 */
 	payload = skb_put(skb, chunk_len);
 	{
-		u32 cursor = 0;
-		u32 remaining = chunk_len;
+		int rc = cnuas_copy_sge_slice(qp, wr, sge_offset, chunk_len,
+					       payload);
 
-		for (i = 0; i < wr->num_sge && remaining > 0; i++) {
-			const struct ib_sge *sge = &wr->sg_list[i];
-			struct cnuas_mr *mr;
-			struct scatterlist *sgl;
-			unsigned int sgl_nents;
-			u32 sge_end = cursor + sge->length;
-			u32 copy_from, copy_len;
-			size_t mr_off;
-			int copied;
-
-			if (sge_end <= sge_offset) {
-				cursor = sge_end;
-				continue;
-			}
-			if (cursor >= sge_offset + chunk_len)
-				break;
-
-			copy_from = (cursor < sge_offset) ?
-				    (sge_offset - cursor) : 0;
-			copy_len = sge->length - copy_from;
-			if (copy_len > remaining)
-				copy_len = remaining;
-
-			mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
-			if (!mr || !mr->umem) {
-				kfree_skb(skb);
-				return -EINVAL;
-			}
-			if (sge->addr < mr->iova ||
-			    sge->addr + sge->length >
-			    mr->iova + mr->length) {
-				kfree_skb(skb);
-				return -EINVAL;
-			}
-
-			mr_off = (sge->addr - mr->iova) + copy_from;
-			sgl = mr->umem->sgt_append.sgt.sgl;
-			sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
-			copied = sg_pcopy_to_buffer(sgl, sgl_nents, payload,
-						    copy_len, mr_off);
-			if (copied != copy_len) {
-				kfree_skb(skb);
-				return -EIO;
-			}
-			payload += copy_len;
-			remaining -= copy_len;
-			cursor = sge_end;
-		}
-		if (remaining != 0) {
+		if (rc) {
 			kfree_skb(skb);
-			return -EINVAL;
+			return rc;
 		}
 	}
 
@@ -2676,10 +2629,12 @@ static int cnuas_send_ack(struct cnuas_qp *qp, u32 ack_psn, u8 syndrome)
  * cnuas_rx_handle_read_resp when the responder's data stream
  * arrives.
  *
- * The local SGE describes the landing buffer; resolve via the
- * MR's umem and stash the (umem, offset, length) tuple so the
- * RX path can sg_pcopy the bytes in without re-validating the
- * sge each time.
+ * The local SGE describes the landing buffer.  The slot takes a
+ * reference on the MR and keeps it until the READ retires, so a
+ * consumer that deregisters mid-flight cannot pull the landing
+ * buffer out from under the response stream.  Landing bytes are a
+ * local write, so the MR has to have been registered with
+ * IB_ACCESS_LOCAL_WRITE.
  */
 static int cnuas_register_read_inflight(struct cnuas_qp *qp,
 					 const struct ib_send_wr *wr,
@@ -2689,31 +2644,40 @@ static int cnuas_register_read_inflight(struct cnuas_qp *qp,
 	struct cnuas_mr *mr;
 	struct cnuas_read_inflight *slot;
 	unsigned long flags;
+	u64 mr_off;
 	u32 idx;
+	int rc;
 
 	if (!wr->num_sge)
 		return -EINVAL;
 	sge = &wr->sg_list[0];
-	mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
-	if (!mr || !mr->umem)
+	mr = cnuas_mr_get_by_lkey(qp->dev, sge->lkey);
+	if (!mr)
 		return -EINVAL;
-	if (sge->addr < mr->iova ||
-	    sge->addr + sge->length > mr->iova + mr->length)
+	if (!cnuas_mr_allows(mr, IB_ACCESS_LOCAL_WRITE)) {
+		cnuas_mr_put(mr);
+		return -EACCES;
+	}
+	rc = cnuas_mr_offset(mr, sge->addr, sge->length, &mr_off);
+	if (rc) {
+		cnuas_mr_put(mr);
 		return -EINVAL;
+	}
 
 	idx = psn & qp->read_inflight_mask;
 	spin_lock_irqsave(&qp->read_inflight_lock, flags);
 	slot = &qp->read_inflight[idx];
 	if (slot->valid) {
 		spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
+		cnuas_mr_put(mr);
 		return -EBUSY;	/* slot collision -- caller throttles */
 	}
 	slot->valid = true;
 	slot->kind = CNUAS_INFLIGHT_READ;
 	slot->psn = psn & 0xffffff;
 	slot->wr_id = wr->wr_id;
-	slot->umem = mr->umem;
-	slot->mr_offset = sge->addr - mr->iova;
+	slot->mr = mr;		/* reference transferred to the slot */
+	slot->mr_offset = mr_off;
 	slot->length = sge->length;
 	slot->received = 0;
 	spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
@@ -2737,37 +2701,69 @@ static int cnuas_register_atomic_inflight(struct cnuas_qp *qp,
 	struct cnuas_mr *mr;
 	struct cnuas_read_inflight *slot;
 	unsigned long flags;
+	u64 mr_off;
 	u32 idx;
+	int rc;
 
 	if (!wr->num_sge)
 		return -EINVAL;
 	sge = &wr->sg_list[0];
 	if (sge->length < sizeof(u64))
 		return -EINVAL;     /* atomic pre-image is exactly 8 bytes */
-	mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
-	if (!mr || !mr->umem)
+	mr = cnuas_mr_get_by_lkey(qp->dev, sge->lkey);
+	if (!mr)
 		return -EINVAL;
-	if (sge->addr < mr->iova ||
-	    sge->addr + sizeof(u64) > mr->iova + mr->length)
+	if (!cnuas_mr_allows(mr, IB_ACCESS_LOCAL_WRITE)) {
+		cnuas_mr_put(mr);
+		return -EACCES;
+	}
+	rc = cnuas_mr_offset(mr, sge->addr, sizeof(u64), &mr_off);
+	if (rc) {
+		cnuas_mr_put(mr);
 		return -EINVAL;
+	}
 
 	idx = psn & qp->read_inflight_mask;
 	spin_lock_irqsave(&qp->read_inflight_lock, flags);
 	slot = &qp->read_inflight[idx];
 	if (slot->valid) {
 		spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
+		cnuas_mr_put(mr);
 		return -EBUSY;
 	}
 	slot->valid = true;
 	slot->kind = kind;
 	slot->psn = psn & 0xffffff;
 	slot->wr_id = wr->wr_id;
-	slot->umem = mr->umem;
-	slot->mr_offset = sge->addr - mr->iova;
+	slot->mr = mr;		/* reference transferred to the slot */
+	slot->mr_offset = mr_off;
 	slot->length = sizeof(u64);     /* atomic pre-image */
 	slot->received = 0;
 	spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
 	return 0;
+}
+
+/*
+ * Undo a cnuas_register_read_inflight / cnuas_register_atomic_inflight
+ * that a later step in post_send failed after.
+ *
+ * The slot owns a counted MR reference and will never be retired by a
+ * response, because the request it describes was never put on the
+ * unacked list and so is never transmitted or retransmitted. Leaving
+ * it armed would pin the MR (and, for a peer MR, the exporter's
+ * dma-buf and BAR mapping) until the QP is destroyed, and would make
+ * the next request that hashes to the same PSN slot fail with -EBUSY.
+ */
+static void cnuas_cancel_inflight(struct cnuas_qp *qp, u32 psn)
+{
+	struct cnuas_read_inflight *slot;
+	unsigned long flags;
+
+	spin_lock_irqsave(&qp->read_inflight_lock, flags);
+	slot = &qp->read_inflight[psn & qp->read_inflight_mask];
+	if (slot->valid && slot->psn == (psn & 0xffffff))
+		cnuas_read_inflight_clear(slot);
+	spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
 }
 
 /*
@@ -2781,7 +2777,7 @@ static int cnuas_register_atomic_inflight(struct cnuas_qp *qp,
  */
 static int cnuas_send_read_resp(struct cnuas_qp *qp,
 				 u8 opcode, u32 resp_psn,
-				 struct ib_umem *umem, size_t mr_offset,
+				 const struct cnuas_mr *mr, u64 mr_offset,
 				 size_t chunk_len)
 {
 	struct cnuas_adapter *adapter;
@@ -2795,9 +2791,7 @@ static int cnuas_send_read_resp(struct cnuas_qp *qp,
 	u8 *icrc;
 	u32 frame_len;
 	__be32 src_ip;
-	struct scatterlist *sgl;
-	unsigned int sgl_nents;
-	int copied;
+	int rc;
 	int ret;
 
 	adapter = cnuas_net_get_primary_adapter();
@@ -2865,13 +2859,10 @@ static int cnuas_send_read_resp(struct cnuas_qp *qp,
 	cnuas_bth_set_ackreq(bth, false);
 
 	payload = skb_put(skb, chunk_len);
-	sgl = umem->sgt_append.sgt.sgl;
-	sgl_nents = umem->sgt_append.sgt.orig_nents;
-	copied = sg_pcopy_to_buffer(sgl, sgl_nents, payload,
-				    chunk_len, mr_offset);
-	if (copied != chunk_len) {
+	rc = cnuas_mr_read(mr, mr_offset, payload, chunk_len);
+	if (rc) {
 		kfree_skb(skb);
-		return -EIO;
+		return rc;
 	}
 
 	icrc = skb_put(skb, CNUAS_ICRC_LEN);
@@ -3217,49 +3208,14 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 			cnuas_deth_set(deth, uwr->remote_qkey, qp->qp_num);
 
 			if (payload_len) {
-				u32 cursor = 0;
-
 				payload = skb_put(skb, payload_len);
-				for (i = 0; i < wr->num_sge; i++) {
-					const struct ib_sge *sge =
-						&wr->sg_list[i];
-					struct cnuas_mr *mr;
-					struct scatterlist *sgl;
-					unsigned int sgl_nents;
-					size_t mr_off;
-					int copied;
-
-					mr = cnuas_mr_lookup_by_lkey(qp,
-								      sge->lkey);
-					if (!mr || !mr->umem) {
-						kfree_skb(skb);
-						ret = -EINVAL;
-						*bad_wr = wr;
-						goto out_unlock;
-					}
-					if (sge->addr < mr->iova ||
-					    sge->addr + sge->length >
-					    mr->iova + mr->length) {
-						kfree_skb(skb);
-						ret = -EINVAL;
-						*bad_wr = wr;
-						goto out_unlock;
-					}
-					mr_off = sge->addr - mr->iova;
-					sgl = mr->umem->sgt_append.sgt.sgl;
-					sgl_nents = mr->umem->sgt_append.sgt
-						    .orig_nents;
-					copied = sg_pcopy_to_buffer(
-						sgl, sgl_nents,
-						payload + cursor,
-						sge->length, mr_off);
-					if (copied != sge->length) {
-						kfree_skb(skb);
-						ret = -EIO;
-						*bad_wr = wr;
-						goto out_unlock;
-					}
-					cursor += sge->length;
+				ret = cnuas_copy_sge_slice(qp, wr, 0,
+							    payload_len,
+							    payload);
+				if (ret) {
+					kfree_skb(skb);
+					*bad_wr = wr;
+					goto out_unlock;
 				}
 			}
 
@@ -3332,6 +3288,9 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 							IB_WC_RDMA_READ,
 							signaled, skb);
 			if (ret) {
+				/* Never queued, so no response will ever
+				 * retire the inflight slot. */
+				cnuas_cancel_inflight(qp, psn);
 				kfree_skb(skb);
 				*bad_wr = wr;
 				break;
@@ -3473,6 +3432,9 @@ static int cnuas_post_send(struct ib_qp *ibqp,
 							true /* signaled */,
 							skb);
 			if (ret) {
+				/* Never queued, so no atomic ack will
+				 * ever retire the inflight slot. */
+				cnuas_cancel_inflight(qp, psn);
 				kfree_skb(skb);
 				*bad_wr = wr;
 				break;
@@ -3593,19 +3555,27 @@ out_unlock:
  * Receive Work Queue posting.
  *
  * For each WR, find the MR that contains the SGE's [addr, length)
- * range, latch its umem + offset into a recv_ring slot, and bump
- * the producer pointer.  We do NOT pin the user buffer
- * separately: the application's prior ibv_reg_mr already pinned
- * it (via ib_umem_get in cnuas_reg_user_mr), and the ring shares
- * that pin's lifetime via the MR's lkey.
+ * range, take a reference on it, and latch (mr, offset, length) into
+ * a recv_ring slot before bumping the producer pointer.  We do NOT
+ * pin the user buffer separately: for a host MR the application's
+ * prior ibv_reg_mr already pinned it (ib_umem_get in
+ * cnuas_reg_user_mr), and for a peer MR the dma-buf import holds the
+ * exporter's range.  What the slot's reference adds is protection
+ * against the consumer deregistering while receives are still armed.
  *
  * The Phase H2 ring is per-QP and treats SGEs above the first as
  * an error (matches rxe's behaviour for the simple-WQE case); the
  * vast majority of consumers (rxe, perftest, libibverbs samples)
  * already fit in one SGE per recv WR.
  */
-static struct cnuas_mr *cnuas_mr_lookup_by_lkey(struct cnuas_qp *qp,
-						  u32 lkey)
+/*
+ * Resolve and validate the single SGE of a receive WR into a ring
+ * slot.  Returns a referenced MR through *out_mr on success; the
+ * caller owns that reference and hands it to the slot.
+ */
+static int cnuas_recv_sge_resolve(struct cnuas_dev *dev,
+				   const struct ib_sge *sge,
+				   struct cnuas_mr **out_mr, u64 *out_off)
 {
 	struct cnuas_dev *dev = qp->dev;
 	struct cnuas_mr *mr;
@@ -4529,7 +4499,7 @@ static void cnuas_rx_handle_read_resp(struct cnuas_qp *qp,
 finish:
 	if (complete) {
 		req_psn = slot->psn;
-		slot->valid = false;
+		cnuas_read_inflight_clear(slot);
 	}
 	spin_unlock_irqrestore(&qp->read_inflight_lock, flags);
 
@@ -4558,14 +4528,15 @@ finish:
  * memory under the requester's compare/swap or addend, and emit
  * an ATOMIC_ACK carrying the pre-image.
  *
- * The atomic op runs inside the kernel against a kmap of the
- * target umem page so the natural cmpxchg/atomic64_t paths apply.
- * IBA C9-104 requires the operation be atomic with respect to
- * concurrent CPU accesses on the responder; using cmpxchg /
- * atomic64_add_return on the kernel mapping satisfies that on
- * x86_64 (single-CPU-cache-line aligned access).  Operand and
- * target are both 8 bytes aligned per IBA, the requester is
- * responsible for that alignment and we NAK_RKEY otherwise.
+ * The atomic itself is applied by cnuas_mr_atomic(), which uses a
+ * real CPU atomic on a kmap of the target page for host MRs and a
+ * lock-serialised read-modify-write for dma-buf peer MRs (BAR MMIO
+ * has no CPU atomic).  IBA C9-104 requires the operation be atomic
+ * with respect to concurrent accesses on the responder; see the
+ * comment on cnuas_peer_atomic_lock for what that means for peer
+ * memory.  Operand and target are both 8-byte aligned per IBA, the
+ * requester is responsible for that alignment and we NAK_RKEY
+ * otherwise.
  */
 static void cnuas_rx_handle_atomic_req(struct cnuas_qp *qp,
 					const struct cnuas_bth *bth,
