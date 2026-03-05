@@ -3577,15 +3577,28 @@ static int cnuas_recv_sge_resolve(struct cnuas_dev *dev,
 				   const struct ib_sge *sge,
 				   struct cnuas_mr **out_mr, u64 *out_off)
 {
-	struct cnuas_dev *dev = qp->dev;
 	struct cnuas_mr *mr;
+	int rc;
 
-	if (!lkey)
-		return NULL;
-	mr = xa_load(&dev->mr_xa, lkey);
-	if (!mr || mr->lkey != lkey)
-		return NULL;
-	return mr;
+	mr = cnuas_mr_get_by_lkey(dev, sge->lkey);
+	if (!mr)
+		return -EINVAL;
+
+	/* A receive lands bytes in the region: without LOCAL_WRITE the
+	 * consumer never asked for that. */
+	if (!cnuas_mr_allows(mr, IB_ACCESS_LOCAL_WRITE)) {
+		cnuas_mr_put(mr);
+		return -EACCES;
+	}
+
+	rc = cnuas_mr_offset(mr, sge->addr, sge->length, out_off);
+	if (rc) {
+		cnuas_mr_put(mr);
+		return -EINVAL;
+	}
+
+	*out_mr = mr;
+	return 0;
 }
 
 /*
@@ -3605,6 +3618,13 @@ static int cnuas_recv_sge_resolve(struct cnuas_dev *dev,
  * cnuas_qp_recv_commit().  If the caller bails (e.g. payload
  * too large), DO NOT commit -- the slot remains at the head of
  * the ring for the peer's retransmit.
+ *
+ * MR reference ownership: the ring holds one reference per armed
+ * slot.  cnuas_qp_recv_commit() hands that reference to the caller's
+ * copy of the slot, which must eventually cnuas_mr_put() it (or pass
+ * it on to qp->rx_msg, which does).  cnuas_qp_recv_bail() leaves the
+ * reference with the ring and the caller's copy becomes stale --
+ * that is why the caller must not touch pop.slot after bailing.
  */
 struct cnuas_recv_pop {
 	struct cnuas_recv_wqe slot;
@@ -3653,12 +3673,16 @@ static void cnuas_qp_recv_commit(struct cnuas_qp *qp,
 		struct cnuas_srq *srq = qp->srq;
 		u32 idx = srq->head & (srq->ring_size - 1);
 
+		/* The MR reference moves to pop->slot; clear the ring's
+		 * pointer rather than putting it. */
+		srq->ring[idx].mr = NULL;
 		srq->ring[idx].used = 0;
 		srq->head++;
 		spin_unlock_irqrestore(&srq->lock, flags);
 	} else {
 		u32 idx = qp->recv_head & (qp->recv_ring_size - 1);
 
+		qp->recv_ring[idx].mr = NULL;
 		qp->recv_ring[idx].used = 0;
 		qp->recv_head++;
 		spin_unlock_irqrestore(&qp->rq_lock, flags);
@@ -3796,6 +3820,7 @@ static int cnuas_post_srq_recv(struct ib_srq *ibsrq,
 		struct cnuas_recv_wqe *slot;
 		const struct ib_sge *sge;
 		struct cnuas_mr *mr;
+		u64 mr_off;
 		u32 idx;
 
 		if (srq->tail - srq->head >= srq->ring_size) {
@@ -3816,15 +3841,8 @@ static int cnuas_post_srq_recv(struct ib_srq *ibsrq,
 		 * per-device.  Same code path as the QP-private
 		 * post_recv just dispatched without a QP context.
 		 */
-		mr = xa_load(&dev->mr_xa, sge->lkey);
-		if (!mr || mr->lkey != sge->lkey || !mr->umem) {
-			ret = -EINVAL;
-			*bad_wr = wr;
-			break;
-		}
-		if (sge->addr < mr->iova ||
-		    sge->addr + sge->length > mr->iova + mr->length) {
-			ret = -EINVAL;
+		ret = cnuas_recv_sge_resolve(dev, sge, &mr, &mr_off);
+		if (ret) {
 			*bad_wr = wr;
 			break;
 		}
@@ -3832,8 +3850,8 @@ static int cnuas_post_srq_recv(struct ib_srq *ibsrq,
 		idx = srq->tail & (srq->ring_size - 1);
 		slot = &srq->ring[idx];
 		slot->wr_id = wr->wr_id;
-		slot->umem = mr->umem;
-		slot->mr_offset = sge->addr - mr->iova;
+		slot->mr = mr;		/* reference transferred to the slot */
+		slot->mr_offset = mr_off;
 		slot->length = sge->length;
 		slot->used = 1;
 		smp_wmb();
@@ -3874,6 +3892,7 @@ static int cnuas_post_recv(struct ib_qp *ibqp,
 		struct cnuas_recv_wqe *slot;
 		const struct ib_sge *sge;
 		struct cnuas_mr *mr;
+		u64 mr_off;
 		u32 idx;
 
 		if (qp->recv_tail - qp->recv_head >= qp->recv_ring_size) {
@@ -3889,16 +3908,8 @@ static int cnuas_post_recv(struct ib_qp *ibqp,
 		}
 
 		sge = &wr->sg_list[0];
-		mr = cnuas_mr_lookup_by_lkey(qp, sge->lkey);
-		if (!mr || !mr->umem) {
-			ret = -EINVAL;
-			*bad_wr = wr;
-			break;
-		}
-
-		if (sge->addr < mr->iova ||
-		    sge->addr + sge->length > mr->iova + mr->length) {
-			ret = -EINVAL;
+		ret = cnuas_recv_sge_resolve(qp->dev, sge, &mr, &mr_off);
+		if (ret) {
 			*bad_wr = wr;
 			break;
 		}
@@ -3906,8 +3917,8 @@ static int cnuas_post_recv(struct ib_qp *ibqp,
 		idx = qp->recv_tail & (qp->recv_ring_size - 1);
 		slot = &qp->recv_ring[idx];
 		slot->wr_id = wr->wr_id;
-		slot->umem = mr->umem;
-		slot->mr_offset = sge->addr - mr->iova;
+		slot->mr = mr;		/* reference transferred to the slot */
+		slot->mr_offset = mr_off;
 		slot->length = sge->length;
 		slot->used = 1;
 		smp_wmb();
@@ -3989,8 +4000,6 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 				 const u8 *payload, size_t payload_len,
 				 u32 psn)
 {
-	struct scatterlist *sgl;
-	unsigned int sgl_nents;
 	u64 wr_id;
 	int ret;
 	u8 op = bth->opcode;
@@ -4038,7 +4047,7 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 		/* If we were mid-message, drop it; the retransmit
 		 * from FIRST will rebuild rx_msg cleanly.
 		 */
-		qp->rx_msg.active = false;
+		cnuas_rx_msg_reset(qp);
 		return 0;
 	}
 
@@ -4058,7 +4067,7 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 			if (payload_len < CNUAS_RETH_LEN) {
 				cnuas_send_ack(qp, psn,
 						CNUAS_AETH_NAK_RKEY);
-				qp->rx_msg.active = false;
+				cnuas_rx_msg_reset(qp);
 				return 0;
 			}
 			reth = (const struct cnuas_reth *)payload;
@@ -4066,18 +4075,21 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 			rkey = cnuas_reth_get_rkey(reth);
 			dma_length = cnuas_reth_get_dma_length(reth);
 
-			mr = xa_load(&dev->mr_xa, rkey);
-			if (!mr || mr->rkey != rkey || !mr->umem) {
+			mr = cnuas_mr_get_by_rkey(dev, rkey);
+			if (!mr) {
 				cnuas_send_ack(qp, psn,
 						CNUAS_AETH_NAK_RKEY);
-				qp->rx_msg.active = false;
+				cnuas_rx_msg_reset(qp);
 				return 0;
 			}
-			if (va < mr->iova ||
-			    va + dma_length > mr->iova + mr->length) {
+			/* A peer writing into our memory needs the
+			 * region to have been registered for it. */
+			if (!cnuas_mr_allows(mr, IB_ACCESS_REMOTE_WRITE) ||
+			    cnuas_mr_offset(mr, va, dma_length, &mr_off)) {
+				cnuas_mr_put(mr);
 				cnuas_send_ack(qp, psn,
 						CNUAS_AETH_NAK_RKEY);
-				qp->rx_msg.active = false;
+				cnuas_rx_msg_reset(qp);
 				return 0;
 			}
 
@@ -4086,6 +4098,7 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 
 			if (is_only) {
 				if (data_len < dma_length) {
+					cnuas_mr_put(mr);
 					cnuas_send_ack(qp, psn,
 						CNUAS_AETH_NAK_RKEY);
 					return 0;
@@ -4093,28 +4106,29 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 				data_len = dma_length;
 			}
 
-			sgl = mr->umem->sgt_append.sgt.sgl;
-			sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
-			mr_off = va - mr->iova;
-			ret = sg_pcopy_from_buffer(sgl, sgl_nents,
-						   (void *)data, data_len,
-						   mr_off);
-			if (ret != data_len) {
+			ret = cnuas_mr_write(mr, mr_off, data, data_len);
+			if (ret) {
+				cnuas_mr_put(mr);
 				cnuas_send_ack(qp, psn,
 						CNUAS_AETH_NAK_RKEY);
-				qp->rx_msg.active = false;
+				cnuas_rx_msg_reset(qp);
 				return 0;
 			}
 
 			if (is_first) {
+				/* Hold the reference for the rest of the
+				 * message; MIDDLE/LAST reuse it. */
+				cnuas_rx_msg_reset(qp);
 				qp->rx_msg.active = true;
 				qp->rx_msg.is_send = false;
 				qp->rx_msg.wants_imm = false;
-				qp->rx_msg.umem = mr->umem;
+				qp->rx_msg.mr = mr;
 				qp->rx_msg.rkey = rkey;
 				qp->rx_msg.base_mr_offset = mr_off;
 				qp->rx_msg.expected_total = dma_length;
 				qp->rx_msg.received = data_len;
+			} else {
+				cnuas_mr_put(mr);
 			}
 		} else if (is_middle || is_last) {
 			if (!qp->rx_msg.active || qp->rx_msg.is_send) {
@@ -4123,7 +4137,7 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 				 */
 				cnuas_send_ack(qp, psn,
 						CNUAS_AETH_NAK_OUT_OF_SEQ);
-				qp->rx_msg.active = false;
+				cnuas_rx_msg_reset(qp);
 				return 0;
 			}
 			data = payload;
@@ -4132,20 +4146,17 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 			    qp->rx_msg.expected_total) {
 				cnuas_send_ack(qp, psn,
 						CNUAS_AETH_NAK_RKEY);
-				qp->rx_msg.active = false;
+				cnuas_rx_msg_reset(qp);
 				return 0;
 			}
-			sgl = qp->rx_msg.umem->sgt_append.sgt.sgl;
-			sgl_nents =
-				qp->rx_msg.umem->sgt_append.sgt.orig_nents;
-			ret = sg_pcopy_from_buffer(
-				sgl, sgl_nents, (void *)data, data_len,
-				qp->rx_msg.base_mr_offset +
-				qp->rx_msg.received);
-			if (ret != data_len) {
+			ret = cnuas_mr_write(qp->rx_msg.mr,
+					      qp->rx_msg.base_mr_offset +
+					      qp->rx_msg.received,
+					      data, data_len);
+			if (ret) {
 				cnuas_send_ack(qp, psn,
 						CNUAS_AETH_NAK_RKEY);
-				qp->rx_msg.active = false;
+				cnuas_rx_msg_reset(qp);
 				return 0;
 			}
 			qp->rx_msg.received += data_len;
@@ -4170,7 +4181,11 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 
 				if (cnuas_qp_recv_peek(qp, &pop, &lflags)) {
 					wr_id = pop.slot.wr_id;
+					/* Takes ownership of the slot's
+					 * MR reference; the IMM carries no
+					 * payload so nothing lands in it. */
 					cnuas_qp_recv_commit(qp, &pop, lflags);
+					cnuas_mr_put(pop.slot.mr);
 					cnuas_cq_add_entry(
 						qp->recv_cq, qp->qp_num,
 						wr_id, total, IB_WC_SUCCESS,
@@ -4180,7 +4195,7 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 		}
 
 		if (is_last || is_only)
-			qp->rx_msg.active = false;
+			cnuas_rx_msg_reset(qp);
 
 		if (ack_req)
 			cnuas_send_ack(qp, psn, CNUAS_AETH_ACK_OK);
@@ -4206,18 +4221,17 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 			return 0;
 		}
 
-		sgl = pop.slot.umem->sgt_append.sgt.sgl;
-		sgl_nents = pop.slot.umem->sgt_append.sgt.orig_nents;
-		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
-					   (void *)payload, payload_len,
-					   pop.slot.mr_offset);
-		if (ret != payload_len) {
+		ret = cnuas_mr_write(pop.slot.mr, pop.slot.mr_offset,
+				      payload, payload_len);
+		if (ret) {
 			cnuas_qp_recv_bail(qp, &pop, lflags);
 			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
 			return 0;
 		}
 		wr_id = pop.slot.wr_id;
+		/* Takes ownership of the slot's MR reference. */
 		cnuas_qp_recv_commit(qp, &pop, lflags);
+		cnuas_mr_put(pop.slot.mr);
 		qp->expected_psn = (psn + 1) & 0xffffff;
 
 		cnuas_cq_add_entry(qp->recv_cq, qp->qp_num, wr_id,
@@ -4230,7 +4244,7 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 		return 0;
 	}
 
-	/* SEND_FIRST: reserve a recv WQE, latch its umem/mr_off
+	/* SEND_FIRST: reserve a recv WQE, latch its MR/offset
 	 * into rx_msg so MIDDLE/LAST can keep writing.
 	 */
 	if (is_first) {
@@ -4248,28 +4262,28 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
 			return 0;
 		}
-		sgl = pop.slot.umem->sgt_append.sgt.sgl;
-		sgl_nents = pop.slot.umem->sgt_append.sgt.orig_nents;
-		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
-					   (void *)payload, payload_len,
-					   pop.slot.mr_offset);
-		if (ret != payload_len) {
+		ret = cnuas_mr_write(pop.slot.mr, pop.slot.mr_offset,
+				      payload, payload_len);
+		if (ret) {
 			cnuas_qp_recv_bail(qp, &pop, lflags);
 			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
 			return 0;
 		}
 
 		/* Consume the WQE now; subsequent fragments use the
-		 * cached umem/mr_offset/wr_id from rx_msg.  This
+		 * cached MR/mr_offset/wr_id from rx_msg.  This
 		 * matches IBA: the WQE is committed at FIRST.  A
 		 * retransmitted FIRST is caught by the duplicate-PSN
-		 * branch above and never reaches here.
+		 * branch above and never reaches here.  The slot's MR
+		 * reference moves into rx_msg and is released when the
+		 * message completes or aborts.
 		 */
+		cnuas_rx_msg_reset(qp);
 		qp->rx_msg.active = true;
 		qp->rx_msg.is_send = true;
 		qp->rx_msg.wants_imm = false;  /* set if LAST_IMM */
 		qp->rx_msg.wr_id = pop.slot.wr_id;
-		qp->rx_msg.umem = pop.slot.umem;
+		qp->rx_msg.mr = pop.slot.mr;
 		qp->rx_msg.base_mr_offset = pop.slot.mr_offset;
 		qp->rx_msg.expected_total = pop.slot.length;
 		qp->rx_msg.received = payload_len;
@@ -4285,24 +4299,22 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 		if (!qp->rx_msg.active || !qp->rx_msg.is_send) {
 			cnuas_send_ack(qp, psn,
 					CNUAS_AETH_NAK_OUT_OF_SEQ);
-			qp->rx_msg.active = false;
+			cnuas_rx_msg_reset(qp);
 			return 0;
 		}
 		if (qp->rx_msg.received + payload_len >
 		    qp->rx_msg.expected_total) {
 			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
-			qp->rx_msg.active = false;
+			cnuas_rx_msg_reset(qp);
 			return 0;
 		}
-		sgl = qp->rx_msg.umem->sgt_append.sgt.sgl;
-		sgl_nents = qp->rx_msg.umem->sgt_append.sgt.orig_nents;
-		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
-					   (void *)payload, payload_len,
-					   qp->rx_msg.base_mr_offset +
-					   qp->rx_msg.received);
-		if (ret != payload_len) {
+		ret = cnuas_mr_write(qp->rx_msg.mr,
+				      qp->rx_msg.base_mr_offset +
+				      qp->rx_msg.received,
+				      payload, payload_len);
+		if (ret) {
 			cnuas_send_ack(qp, psn, CNUAS_AETH_NAK_RKEY);
-			qp->rx_msg.active = false;
+			cnuas_rx_msg_reset(qp);
 			return 0;
 		}
 		qp->rx_msg.received += payload_len;
@@ -4316,7 +4328,7 @@ static int cnuas_rx_handle_data(struct cnuas_qp *qp,
 					    wants_imm ?
 					      IB_WC_RECV_RDMA_WITH_IMM
 					      : IB_WC_RECV);
-			qp->rx_msg.active = false;
+			cnuas_rx_msg_reset(qp);
 		}
 
 		if (ack_req)
@@ -4352,6 +4364,7 @@ static void cnuas_rx_handle_read_req(struct cnuas_qp *qp,
 	u32 dma_length;
 	u32 req_psn;
 	u32 sent;
+	u64 mr_off;
 	/* Per-fragment payload budget: cap at the requester's path
 	 * MTU so READ_RESP frames fit inside what the requester told
 	 * us it can handle, and never exceed the wire envelope.
@@ -4370,12 +4383,15 @@ static void cnuas_rx_handle_read_req(struct cnuas_qp *qp,
 	dma_length = cnuas_reth_get_dma_length(reth);
 	req_psn = cnuas_bth_get_psn(bth);
 
-	mr = xa_load(&dev->mr_xa, rkey);
-	if (!mr || mr->rkey != rkey || !mr->umem) {
+	mr = cnuas_mr_get_by_rkey(dev, rkey);
+	if (!mr) {
 		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
 		return;
 	}
-	if (va < mr->iova || va + dma_length > mr->iova + mr->length) {
+	/* Serving a peer's READ is a remote read of our region. */
+	if (!cnuas_mr_allows(mr, IB_ACCESS_REMOTE_READ) ||
+	    cnuas_mr_offset(mr, va, dma_length, &mr_off)) {
+		cnuas_mr_put(mr);
 		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
 		return;
 	}
@@ -4402,17 +4418,18 @@ static void cnuas_rx_handle_read_req(struct cnuas_qp *qp,
 			opcode = CNUAS_OP_RC_RDMA_READ_RESP_MIDDLE;
 		}
 
-		ret = cnuas_send_read_resp(qp, opcode, psn,
-					    mr->umem,
-					    (va - mr->iova) + sent,
-					    chunk);
+		ret = cnuas_send_read_resp(qp, opcode, psn, mr,
+					    mr_off + sent, chunk);
 		if (ret) {
+			cnuas_mr_put(mr);
 			cnuas_send_ack(qp, req_psn,
 					CNUAS_AETH_NAK_RKEY);
 			return;
 		}
 		sent += chunk;
 	}
+
+	cnuas_mr_put(mr);
 }
 
 /*
@@ -4432,11 +4449,9 @@ static void cnuas_rx_handle_read_resp(struct cnuas_qp *qp,
 				       const u8 *payload, size_t payload_len)
 {
 	struct cnuas_read_inflight *slot = NULL;
-	struct scatterlist *sgl;
-	unsigned int sgl_nents;
 	unsigned long flags;
 	u32 i;
-	int copied;
+	int rc;
 	bool last;
 	u32 req_psn = 0;
 	bool complete = false;
@@ -4481,12 +4496,9 @@ static void cnuas_rx_handle_read_resp(struct cnuas_qp *qp,
 		goto finish;
 	}
 
-	sgl = slot->umem->sgt_append.sgt.sgl;
-	sgl_nents = slot->umem->sgt_append.sgt.orig_nents;
-	copied = sg_pcopy_from_buffer(sgl, sgl_nents,
-				      (void *)payload, payload_len,
-				      slot->mr_offset + slot->received);
-	if (copied != payload_len) {
+	rc = cnuas_mr_write(slot->mr, slot->mr_offset + slot->received,
+			     payload, payload_len);
+	if (rc) {
 		status = IB_WC_REM_OP_ERR;
 		complete = true;
 		goto finish;
@@ -4545,15 +4557,11 @@ static void cnuas_rx_handle_atomic_req(struct cnuas_qp *qp,
 	struct cnuas_dev *dev = qp->dev;
 	const struct cnuas_atomic_eth *aeth_req;
 	struct cnuas_mr *mr;
-	u64 va, swap_or_add, compare, original;
+	u64 va, swap_or_add, compare, original = 0;
+	u64 mr_off;
 	u32 rkey, req_psn;
 	u8 op = bth->opcode;
-	struct scatterlist *sgl;
-	unsigned int sgl_nents;
-	u64 *target_kaddr;
-	struct page *page;
-	unsigned int page_off;
-	int rcopy;
+	int rc;
 
 	if (payload_len < CNUAS_ATOMIC_ETH_LEN) {
 		cnuas_send_ack(qp, cnuas_bth_get_psn(bth),
@@ -4567,78 +4575,33 @@ static void cnuas_rx_handle_atomic_req(struct cnuas_qp *qp,
 	compare = cnuas_atomic_eth_get_compare(aeth_req);
 	req_psn = cnuas_bth_get_psn(bth);
 
-	mr = xa_load(&dev->mr_xa, rkey);
-	if (!mr || mr->rkey != rkey || !mr->umem) {
+	mr = cnuas_mr_get_by_rkey(dev, rkey);
+	if (!mr) {
+		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
+		return;
+	}
+	/* An RC atomic both reads and writes the region, so IBA wants
+	 * REMOTE_ATOMIC specifically -- REMOTE_WRITE is not enough. */
+	if (!cnuas_mr_allows(mr, IB_ACCESS_REMOTE_ATOMIC)) {
+		cnuas_mr_put(mr);
 		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
 		return;
 	}
 	/* 8-byte natural alignment per IBA C9-? . */
-	if ((va & 7u) || va < mr->iova ||
-	    va + sizeof(u64) > mr->iova + mr->length) {
+	if ((va & 7u) || cnuas_mr_offset(mr, va, sizeof(u64), &mr_off)) {
+		cnuas_mr_put(mr);
 		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
 		return;
 	}
 
-	/* Resolve the umem offset -> kernel page + offset.  We can't
-	 * use sg_pcopy_to_buffer here because we need an atomic RMW
-	 * on the underlying memory, not a copy.  Walk the umem
-	 * scatterlist once to find the page that contains
-	 * (va - mr->iova).
-	 */
-	{
-		u64 mr_off = va - mr->iova;
-		u64 cursor = 0;
-		int i;
-
-		sgl = mr->umem->sgt_append.sgt.sgl;
-		sgl_nents = mr->umem->sgt_append.sgt.orig_nents;
-		page = NULL;
-		page_off = 0;
-		for (i = 0; i < (int)sgl_nents; i++) {
-			struct scatterlist *s = &sgl[i];
-			u64 sg_len = sg_dma_len(s) ?: s->length;
-
-			if (mr_off < cursor + sg_len) {
-				page = sg_page(s);
-				page_off = s->offset +
-					   (unsigned int)(mr_off - cursor);
-				break;
-			}
-			cursor += sg_len;
-		}
-	}
-	if (!page) {
+	rc = cnuas_mr_atomic(mr, mr_off,
+			      op == CNUAS_OP_RC_CMP_AND_SWAP,
+			      compare, swap_or_add, &original);
+	cnuas_mr_put(mr);
+	if (rc) {
 		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
 		return;
 	}
-	/* The 8-byte target must not straddle a page boundary -- IBA
-	 * 8-byte alignment guarantees this on the host page-size we
-	 * support (>=4K).  Refuse and NAK if a hostile sender
-	 * straddles. */
-	if (page_off > PAGE_SIZE - sizeof(u64)) {
-		cnuas_send_ack(qp, req_psn, CNUAS_AETH_NAK_RKEY);
-		return;
-	}
-
-	{
-		u8 *kbase = kmap_local_page(page);
-
-		target_kaddr = (u64 *)(kbase + page_off);
-		if (op == CNUAS_OP_RC_CMP_AND_SWAP) {
-			/* cmpxchg64: if *target == compare, set to swap;
-			 * returns the value that was at *target. */
-			original = cmpxchg(target_kaddr, compare,
-					   swap_or_add);
-		} else {
-			/* FETCH_AND_ADD: atomically add swap_or_add to
-			 * *target, return the pre-image. */
-			original = (u64)atomic64_fetch_add(
-					(s64)swap_or_add,
-					(atomic64_t *)target_kaddr);
-		}
-		kunmap_local(kbase);
-	}
-	(void)rcopy;
 
 	(void)cnuas_send_atomic_ack(qp, req_psn, original);
 }
@@ -4661,10 +4624,7 @@ static void cnuas_rx_handle_atomic_ack(struct cnuas_qp *qp,
 	u32 idx;
 	u8 syndrome;
 	u64 original;
-	struct scatterlist *sgl;
-	unsigned int sgl_nents;
-	int copied;
-	struct ib_umem *umem = NULL;
+	struct cnuas_mr *mr = NULL;
 	u64 mr_offset = 0;
 	u32 req_psn = 0;
 	bool found = false;
@@ -4683,7 +4643,10 @@ static void cnuas_rx_handle_atomic_ack(struct cnuas_qp *qp,
 	if (slot->valid && slot->psn == ack_psn &&
 	    (slot->kind == CNUAS_INFLIGHT_ATOMIC_CMP_SWP ||
 	     slot->kind == CNUAS_INFLIGHT_ATOMIC_FETCH_ADD)) {
-		umem = slot->umem;
+		/* Take the slot's reference over rather than putting
+		 * it: the landing copy below still needs the MR. */
+		mr = slot->mr;
+		slot->mr = NULL;
 		mr_offset = slot->mr_offset;
 		req_psn = slot->psn;
 		slot->valid = false;
@@ -4696,12 +4659,9 @@ static void cnuas_rx_handle_atomic_ack(struct cnuas_qp *qp,
 		return;
 
 	/* Deliver the pre-image into the requester's local SGE. */
-	sgl = umem->sgt_append.sgt.sgl;
-	sgl_nents = umem->sgt_append.sgt.orig_nents;
-	copied = sg_pcopy_to_buffer(sgl, sgl_nents, &original,
-				    sizeof(original), mr_offset);
-	if (copied != sizeof(original))
+	if (cnuas_mr_write(mr, mr_offset, &original, sizeof(original)))
 		syndrome = CNUAS_AETH_NAK_RKEY;
+	cnuas_mr_put(mr);
 
 	/* absorb_ack retires the unacked entry and emits the
 	 * IB_WC_COMP_SWAP / IB_WC_FETCH_ADD completion (wc_opcode
@@ -4804,8 +4764,6 @@ static void cnuas_rx_deliver_ud(struct cnuas_qp *qp,
 				 bool wants_imm)
 {
 	struct cnuas_recv_pop pop;
-	struct scatterlist *sgl;
-	unsigned int sgl_nents;
 	unsigned long lflags;
 	u8 grh[40];
 	int ret;
@@ -4822,22 +4780,13 @@ static void cnuas_rx_deliver_ud(struct cnuas_qp *qp,
 	cnuas_synth_grh(grh, src_ip, dst_ip, tos, ttl,
 			 (u16)payload_len);
 
-	sgl = pop.slot.umem->sgt_append.sgt.sgl;
-	sgl_nents = pop.slot.umem->sgt_append.sgt.orig_nents;
-	ret = sg_pcopy_from_buffer(sgl, sgl_nents, grh, 40,
-				   pop.slot.mr_offset);
-	if (ret != 40) {
+	ret = cnuas_mr_write(pop.slot.mr, pop.slot.mr_offset, grh, 40);
+	if (!ret && payload_len)
+		ret = cnuas_mr_write(pop.slot.mr, pop.slot.mr_offset + 40,
+				      payload, payload_len);
+	if (ret) {
 		cnuas_qp_recv_bail(qp, &pop, lflags);
 		return;
-	}
-	if (payload_len) {
-		ret = sg_pcopy_from_buffer(sgl, sgl_nents,
-					   (void *)payload, payload_len,
-					   pop.slot.mr_offset + 40);
-		if (ret != payload_len) {
-			cnuas_qp_recv_bail(qp, &pop, lflags);
-			return;
-		}
 	}
 
 	cnuas_cq_add_entry_full(qp->recv_cq, qp->qp_num,
@@ -4846,7 +4795,9 @@ static void cnuas_rx_deliver_ud(struct cnuas_qp *qp,
 				 wants_imm ? IB_WC_RECV_RDMA_WITH_IMM
 					   : IB_WC_RECV,
 				 IB_WC_GRH, src_qp_num);
+	/* Takes ownership of the slot's MR reference. */
 	cnuas_qp_recv_commit(qp, &pop, lflags);
+	cnuas_mr_put(pop.slot.mr);
 }
 
 static void cnuas_rx_handle_ud(struct cnuas_dev *dev,
