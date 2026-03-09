@@ -1701,8 +1701,33 @@ static int cnuas_destroy_qp(struct ib_qp *ibqp, struct ib_udata *udata)
 	 */
 	cnuas_qp_flush_unacked(qp, IB_WC_WR_FLUSH_ERR);
 	timer_shutdown_sync(&qp->retry_timer);
+
+	/*
+	 * Release every MR reference the QP still holds: armed recv
+	 * WQEs, an in-progress inbound message, and any in-flight
+	 * READ/atomic landing slot.  Without this a consumer that
+	 * destroys a QP with receives still posted leaks the umem pin
+	 * or the dma-buf vmap behind them.
+	 */
+	if (qp->read_inflight) {
+		u32 i;
+
+		for (i = 0; i <= qp->read_inflight_mask; i++)
+			if (qp->read_inflight[i].mr)
+				cnuas_read_inflight_clear(&qp->read_inflight[i]);
+	}
+	cnuas_rx_msg_reset(qp);
+
 	kfree(qp->read_inflight);
 	qp->read_inflight = NULL;
+
+	if (qp->recv_ring) {
+		u32 i;
+
+		for (i = 0; i < qp->recv_ring_size; i++)
+			if (qp->recv_ring[i].mr)
+				cnuas_recv_wqe_clear(&qp->recv_ring[i]);
+	}
 
 	kfree(qp->recv_ring);
 	qp->recv_ring = NULL;
@@ -3790,10 +3815,18 @@ static int cnuas_destroy_srq(struct ib_srq *ibsrq, struct ib_udata *udata)
 	struct cnuas_srq *srq = to_cnuas_srq(ibsrq);
 
 	/* Caller (ib_core) guarantees no QPs reference us by the
-	 * time destroy_srq runs (it tears down QPs first).  Just
-	 * free the ring; the surrounding ibsrq embedded object is
-	 * freed by the verbs core.
+	 * time destroy_srq runs (it tears down QPs first).  Release
+	 * the MR references still held by armed slots, then free the
+	 * ring; the surrounding ibsrq embedded object is freed by the
+	 * verbs core.
 	 */
+	if (srq->ring) {
+		u32 i;
+
+		for (i = 0; i < srq->ring_size; i++)
+			if (srq->ring[i].mr)
+				cnuas_recv_wqe_clear(&srq->ring[i]);
+	}
 	kfree(srq->ring);
 	srq->ring = NULL;
 	srq->ring_size = 0;
@@ -5360,6 +5393,52 @@ static struct notifier_block cnuas_rocev2_rx_nb = {
 	.notifier_call = cnuas_rocev2_rx,
 };
 
+static struct cnuas_mr *cnuas_mr_alloc(struct cnuas_dev *dev,
+					enum cnuas_mr_kind kind,
+					u64 iova, u64 length, int access)
+{
+	struct cnuas_mr *mr;
+
+	mr = kzalloc(sizeof(*mr), GFP_KERNEL);
+	if (!mr)
+		return NULL;
+
+	kref_init(&mr->ref);
+	INIT_WORK(&mr->release_work, cnuas_mr_release_work);
+	mr->dev = dev;
+	mr->kind = kind;
+	mr->iova = iova;
+	mr->length = length;
+	mr->access_flags = access;
+	return mr;
+}
+
+/*
+ * Publish an MR under a stable 32-bit key.
+ *
+ * The key is an index allocated from the dev-wide xarray so the RX
+ * path can recover the MR from an sge->lkey or a RETH rkey without
+ * ever casting a kernel pointer through a u32 (which truncates on
+ * 64-bit).  Index 0 is reserved so the wire-level "lkey == 0"
+ * sentinel stays unused.
+ */
+static int cnuas_mr_publish(struct cnuas_dev *dev, struct cnuas_mr *mr)
+{
+	u32 key;
+	int ret;
+
+	ret = xa_alloc(&dev->mr_xa, &key, mr, XA_LIMIT(1, U32_MAX),
+		       GFP_KERNEL);
+	if (ret)
+		return ret;
+
+	mr->lkey = key;
+	mr->rkey = key;
+	mr->ibmr.lkey = key;
+	mr->ibmr.rkey = key;
+	return 0;
+}
+
 static struct ib_mr *cnuas_reg_user_mr(struct ib_pd *ibpd, u64 start,
 					u64 length, u64 virt_addr,
 					int access, struct ib_dmah *dmah,
@@ -5368,10 +5447,12 @@ static struct ib_mr *cnuas_reg_user_mr(struct ib_pd *ibpd, u64 start,
 	struct cnuas_dev *dev = to_cnuas_dev(ibpd->device);
 	struct cnuas_mr *mr;
 	struct ib_umem *umem;
-	u32 lkey;
 	int ret;
 
-	mr = kzalloc(sizeof(*mr), GFP_KERNEL);
+	if (dmah)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	mr = cnuas_mr_alloc(dev, CNUAS_MR_UMEM, virt_addr, length, access);
 	if (!mr)
 		return ERR_PTR(-ENOMEM);
 
@@ -5380,32 +5461,146 @@ static struct ib_mr *cnuas_reg_user_mr(struct ib_pd *ibpd, u64 start,
 		kfree(mr);
 		return ERR_CAST(umem);
 	}
-
 	mr->umem = umem;
-	mr->iova = virt_addr;
-	mr->length = length;
 
-	/* Allocate a stable 32-bit index from the dev-wide xarray so
-	 * we can recover the MR from sge->lkey in the RX path
-	 * without casting a kernel pointer through a u32 (which
-	 * truncates on 64-bit).  Index range is reserved to skip 0
-	 * so the wire-level "lkey == 0" sentinel stays unused.
-	 */
-	ret = xa_alloc(&dev->mr_xa, &lkey, mr,
-		       XA_LIMIT(1, U32_MAX), GFP_KERNEL);
+	ret = cnuas_mr_publish(dev, mr);
 	if (ret) {
 		ib_umem_release(umem);
 		kfree(mr);
 		return ERR_PTR(ret);
 	}
 
-	mr->lkey = lkey;
-	mr->rkey = lkey;
+	return &mr->ibmr;
+}
 
-	mr->ibmr.lkey = mr->lkey;
-	mr->ibmr.rkey = mr->rkey;
+/*
+ * dma-buf memory region (cnuasnic-peermem).
+ *
+ * This is the importer half of the Cnuas peer-memory path.  The
+ * exporter is CnuasGPU's CNUASGPU_IOC_EXPORT_DMABUF, which hands out
+ * a dma-buf over a window of the GPU's PCI BAR1; userspace passes
+ * that fd straight to ibv_reg_dmabuf_mr(), and the uverbs core
+ * lands here through UVERBS_METHOD_REG_DMABUF_MR.
+ *
+ * Note what this is NOT: it is not the out-of-tree
+ * ib_register_peer_memory_client interface that nvidia-peermem
+ * implements.  The pinned Cnuas kernel already carries
+ * ib_device_ops.reg_user_mr_dmabuf, so peer memory arrives through
+ * the standard verbs surface with no side-channel registration API
+ * and no GPL-symbol shim.
+ *
+ * CnuasNIC is a software RNIC: there is no hardware engine to feed a
+ * scatter list to, and the CPU has to touch the bytes.  So instead of
+ * ib_umem_dmabuf_get_pinned() + a DMA mapping of the BAR, we vmap the
+ * dma-buf for the MR's lifetime and route every access through the
+ * iosys_map the exporter handed back.  Because that map is tagged
+ * is_iomem, cnuas_mr_read()/cnuas_mr_write() compile down to
+ * memcpy_fromio/toio and the BAR is never treated as ordinary RAM.
+ */
+static struct ib_mr *cnuas_reg_user_mr_dmabuf(struct ib_pd *ibpd, u64 offset,
+					       u64 length, u64 virt_addr,
+					       int fd, int access,
+					       struct ib_dmah *dmah,
+					       struct uverbs_attr_bundle *attrs)
+{
+	struct cnuas_dev *dev = to_cnuas_dev(ibpd->device);
+	struct cnuas_mr *mr;
+	struct dma_buf *dmabuf;
+	u64 end;
+	int ret;
+
+	if (dmah)
+		return ERR_PTR(-EOPNOTSUPP);
+	if (!length)
+		return ERR_PTR(-EINVAL);
+	/* The uverbs core already rejects a page-offset mismatch
+	 * between offset and iova; re-check the arithmetic that is
+	 * ours to get wrong. */
+	if (check_add_overflow(offset, length, &end))
+		return ERR_PTR(-EINVAL);
+	if (check_add_overflow(virt_addr, length, &end))
+		return ERR_PTR(-EINVAL);
+	if ((offset & ~PAGE_MASK) != (virt_addr & ~PAGE_MASK))
+		return ERR_PTR(-EINVAL);
+
+	dmabuf = dma_buf_get(fd);
+	if (IS_ERR(dmabuf))
+		return ERR_CAST(dmabuf);	/* -EINVAL on a wrong fd type */
+
+	if (offset + length > dmabuf->size) {
+		ret = -EINVAL;
+		goto err_put_dmabuf;
+	}
+
+	mr = cnuas_mr_alloc(dev, CNUAS_MR_DMABUF, virt_addr, length, access);
+	if (!mr) {
+		ret = -ENOMEM;
+		goto err_put_dmabuf;
+	}
+	mr->dmabuf = dmabuf;
+	mr->dmabuf_offset = offset;
+
+	/* Held for the MR's lifetime: a software RNIC copies on every
+	 * WQE and cannot afford to establish the mapping per packet,
+	 * and re-vmapping under the RX softirq is not possible anyway
+	 * (dma_buf_vmap sleeps). */
+	ret = dma_buf_vmap_unlocked(dmabuf, &mr->map);
+	if (ret)
+		goto err_free_mr;
+	mr->vmapped = true;
+
+	/*
+	 * Announce CPU access for the whole registration, and use the
+	 * answer as an access-control probe.
+	 *
+	 * For a BAR exporter this is bookkeeping, but a host-memory
+	 * exporter needs it to know its pages are being touched by the
+	 * CPU rather than by a device, and dropping it would make this
+	 * driver correct only against Cnuas's own exporter.
+	 *
+	 * A refusal in the writing direction is meaningful: it is how
+	 * an exporter declares a read-only window, since dma-buf has
+	 * no read-only vmap.  Fall back to DMA_FROM_DEVICE and, if
+	 * that is accepted, treat the region as read-only rather than
+	 * silently writing through a mapping the exporter told us not
+	 * to write.  An exporter that implements neither callback
+	 * accepts both and is unconstrained, which is correct.
+	 */
+	ret = dma_buf_begin_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+	if (!ret) {
+		mr->cpu_access = true;
+		mr->cpu_dir = DMA_BIDIRECTIONAL;
+	} else if (ret == -EPERM || ret == -EACCES) {
+		if (!dma_buf_begin_cpu_access(dmabuf, DMA_FROM_DEVICE)) {
+			mr->cpu_access = true;
+			mr->cpu_dir = DMA_FROM_DEVICE;
+		}
+		mr->read_only = true;
+	}
+
+	if (mr->read_only &&
+	    (access & (IB_ACCESS_LOCAL_WRITE | IB_ACCESS_REMOTE_WRITE |
+		       IB_ACCESS_REMOTE_ATOMIC))) {
+		ret = -EPERM;
+		goto err_teardown;
+	}
+
+	ret = cnuas_mr_publish(dev, mr);
+	if (ret)
+		goto err_teardown;
 
 	return &mr->ibmr;
+
+err_teardown:
+	cnuas_mr_backing_teardown(mr);	/* drops the dma_buf reference */
+	kfree(mr);
+	return ERR_PTR(ret);
+err_free_mr:
+	mr->dmabuf = NULL;
+	kfree(mr);
+err_put_dmabuf:
+	dma_buf_put(dmabuf);
+	return ERR_PTR(ret);
 }
 
 static int cnuas_dereg_mr(struct ib_mr *ibmr, struct ib_udata *udata)
@@ -5413,12 +5608,16 @@ static int cnuas_dereg_mr(struct ib_mr *ibmr, struct ib_udata *udata)
 	struct cnuas_dev *dev = to_cnuas_dev(ibmr->device);
 	struct cnuas_mr *mr = to_cnuas_mr(ibmr);
 
+	/*
+	 * Unpublish first so no new lookup can find the key, then drop
+	 * the consumer's reference.  Posted receive WQEs and in-flight
+	 * READ/atomic slots may still hold references; the backing --
+	 * umem pin or dma-buf vmap -- goes away when the last of them
+	 * drains, which is what keeps a dereg racing the RX path from
+	 * being a use-after-free.
+	 */
 	xa_erase(&dev->mr_xa, mr->lkey);
-
-	if (mr->umem)
-		ib_umem_release(mr->umem);
-
-	kfree(mr);
+	cnuas_mr_put(mr);
 	return 0;
 }
 
@@ -5504,6 +5703,14 @@ static const struct ib_device_ops cnuas_ib_ops = {
 	.req_notify_cq = cnuas_req_notify_cq,
 
 	.reg_user_mr = cnuas_reg_user_mr,
+	/*
+	 * Peer memory arrives here.  Registering this op is what makes
+	 * ib_core advertise IB_USER_VERBS_CMD_REG_DMABUF_MR /
+	 * UVERBS_METHOD_REG_DMABUF_MR, so a userspace consumer with a
+	 * new enough rdma-core can call ibv_reg_dmabuf_mr() on a
+	 * CnuasGPU export.
+	 */
+	.reg_user_mr_dmabuf = cnuas_reg_user_mr_dmabuf,
 	.dereg_mr = cnuas_dereg_mr,
 
 	.post_send = cnuas_post_send,
@@ -5833,8 +6040,24 @@ i3_done:
 		}
 	}
 
+	/*
+	 * MR teardown runs on a private queue rather than a system one
+	 * so module exit can flush it: the work item calls back into
+	 * this module, and a pending item at unload would be a call
+	 * into freed text.  Created last, because nothing can register
+	 * an MR until ib_register_device() succeeds.
+	 */
+	cnuas_mr_wq = alloc_workqueue("cnuas_ib_mr", WQ_UNBOUND, 0);
+	if (!cnuas_mr_wq) {
+		xa_destroy(&dev->mr_xa);
+		ib_dealloc_device(&dev->ibdev);
+		return -ENOMEM;
+	}
+
 	ret = ib_register_device(&dev->ibdev, CNUAS_IB_DRV_NAME, NULL);
 	if (ret) {
+		destroy_workqueue(cnuas_mr_wq);
+		cnuas_mr_wq = NULL;
 		xa_destroy(&dev->mr_xa);
 		ib_dealloc_device(&dev->ibdev);
 		return ret;
@@ -5871,6 +6094,17 @@ static void __exit cnuas_ib_exit(void)
 		 */
 		synchronize_rcu();
 		ib_unregister_device(&dev->ibdev);
+		/*
+		 * ib_unregister_device has dereg'd every MR, but the
+		 * final put may only have queued the teardown, and the
+		 * struct itself is freed by RCU.  Drain both before the
+		 * module text goes away.
+		 */
+		if (cnuas_mr_wq) {
+			destroy_workqueue(cnuas_mr_wq);
+			cnuas_mr_wq = NULL;
+		}
+		rcu_barrier();
 		xa_destroy(&dev->mr_xa);
 		ib_dealloc_device(&dev->ibdev);
 	}
