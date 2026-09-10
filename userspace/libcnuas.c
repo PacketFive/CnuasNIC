@@ -10,6 +10,11 @@
 #include <infiniband/driver.h>
 #include <infiniband/verbs.h>
 
+/*
+ * PCI identity. Must match the emulated cnuas-vnic device in QEMU.
+ * EXPERIMENTAL IDs (QEMU 1af4:10f0-10ff range); replace with an assigned
+ * 1b36 device ID before upstream submission or product shipment.
+ */
 #define CNUAS_VENDOR_ID     0x1AF4
 #define CNUAS_DEVICE_ID     0x10F0
 #define CNUAS_ABI_VERSION   1

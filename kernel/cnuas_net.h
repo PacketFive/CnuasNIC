@@ -6,10 +6,15 @@
 #include <linux/notifier.h>
 #include <linux/pci.h>
 
+/*
+ * PCI identity. Must match the emulated cnuas-vnic device in QEMU.
+ *
+ * EXPERIMENTAL IDs: Red Hat / Qumranet vendor (0x1af4) with a device ID from
+ * the QEMU experimental range 1af4:10f0-10ff. Replace with an officially
+ * assigned 1b36 device ID before upstream submission or product shipment.
+ */
 #define CNUAS_VENDOR_ID     0x1AF4
 #define CNUAS_DEVICE_ID     0x10F0
-
-#define CNUAS_MMIO_SIZE     4096
 #define CNUAS_MAX_FRAME     9216
 /* BAR0 register window; lost in the Hi* -> Cnuas* rename. */
 #define CNUAS_MMIO_SIZE     4096

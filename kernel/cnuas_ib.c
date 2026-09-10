@@ -837,7 +837,7 @@ static int cnuas_query_pkey(struct ib_device *ibdev, u32 port_num,
  * mlx5) which we mirror so userspace tooling sees consistent
  * results:
  *   * partition_cap = 1     (one P_Key partition: 0xFFFF)
- *   * vendor_id     = 0x1AF4 (PacketFive Cnuas, 3 bytes)
+ *   * vendor_id     = 0x1AF4 (Red Hat/Qumranet, emulated; experimental)
  *   * device_id     = 0x10F0 (Cnuas RoCE-IB-vNIC)
  *   * sys_guid = node_guid (single-port CA convention)
  *   * port_guid = node_guid + port_num - 1
