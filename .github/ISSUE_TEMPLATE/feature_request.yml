@@ -1,0 +1,46 @@
+name: Feature request
+description: Propose a bounded enhancement
+title: "feature: "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Describe the use case and current limitation.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe the behavior and scope, not only an implementation.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Describe alternatives considered and why they do not meet the need.
+  - type: dropdown
+    id: rfc
+    attributes:
+      label: RFC requirement
+      description: Does this add a subsystem, component, public interface, or architecture change?
+      options:
+        - "No"
+        - "Yes, I will open an RFC pull request before implementation"
+        - "Unsure"
+    validations:
+      required: true
+  - type: textarea
+    id: effects
+    attributes:
+      label: Compatibility and operational effects
+      description: Note API, ABI, protocol, migration, security, and cross-repository effects.
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Submission checks
+      options:
+        - label: I searched existing issues and RFCs.
+          required: true

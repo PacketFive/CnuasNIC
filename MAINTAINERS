@@ -1,0 +1,39 @@
+CnuasNIC maintainership
+=======================
+
+Field definitions
+-----------------
+
+M: Maintainer with merge and release responsibility
+R: Reviewer or GitHub review team
+W: Project or documentation website
+T: Source repository
+F: Maintained file or directory pattern
+
+CNUASNIC PROJECT
+M: Weqaar Janjua <weqaar.janjua@packetfive.com>
+R: @weqaar
+W: https://cnuas.io/
+T: https://github.com/PacketFive/CnuasNIC.git
+F: *
+
+CNUASNIC KERNEL DRIVERS
+M: Weqaar Janjua <weqaar.janjua@packetfive.com>
+R: @weqaar
+F: kernel/
+
+CNUASNIC RDMA-CORE PROVIDER
+M: Weqaar Janjua <weqaar.janjua@packetfive.com>
+R: @weqaar
+F: rdma-core/
+
+CNUASNIC USERSPACE
+M: Weqaar Janjua <weqaar.janjua@packetfive.com>
+R: @weqaar
+F: userspace/
+
+CNUASNIC DOCUMENTATION AND RFCs
+M: Weqaar Janjua <weqaar.janjua@packetfive.com>
+R: @weqaar
+F: docs/
+F: *.md

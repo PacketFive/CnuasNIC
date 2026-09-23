@@ -1,0 +1,41 @@
+name: Usage question
+description: Ask for installation, configuration, or operation help
+title: "question: "
+body:
+  - type: input
+    id: revision
+    attributes:
+      label: Revision
+      description: Commit SHA or release version in use.
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: Describe what you are trying to achieve.
+    validations:
+      required: true
+  - type: textarea
+    id: attempted
+    attributes:
+      label: What you tried
+      description: Include commands, configuration, and complete errors with sensitive data removed.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, architecture, hypervisor, hardware, and relevant dependencies.
+    validations:
+      required: true
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Submission checks
+      options:
+        - label: I searched the documentation and existing issues.
+          required: true
+        - label: This request contains no credentials or private data.
+          required: true

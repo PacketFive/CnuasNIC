@@ -1,0 +1,67 @@
+name: Bug report
+description: Report reproducible incorrect behavior
+title: "bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security vulnerabilities here. Use the Security tab and
+        select Report a vulnerability.
+  - type: input
+    id: revision
+    attributes:
+      label: Revision
+      description: Commit SHA or release version where the problem occurs.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, architecture, hypervisor, hardware, and configuration.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction steps
+      description: Provide the smallest complete sequence that reproduces the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed behavior
+      description: Include complete errors and relevant logs with sensitive data removed.
+    validations:
+      required: true
+  - type: textarea
+    id: validation
+    attributes:
+      label: Additional validation
+      description: Describe checks already run and whether the issue is a regression.
+  - type: dropdown
+    id: ai
+    attributes:
+      label: AI assistance
+      description: Did AI assistance materially influence this report or reproducer?
+      options:
+        - "No"
+        - "Yes, disclosed in the report"
+    validations:
+      required: true
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Submission checks
+      options:
+        - label: I searched existing issues.
+          required: true
+        - label: This report contains no credentials or private data.
+          required: true
