@@ -26,6 +26,8 @@ See `cnuas-abi.h` for the kernel-userspace ABI shared with rdma-core.
 | `kernel/PEERMEM.md` | dma-buf peer-memory design: how `reg_user_mr_dmabuf` lets an MR name another device's BAR |
 | `rdma-core/` | rdma-core provider (drop-in for the upstream `rdma-core` source tree) |
 | `userspace/` | Standalone `libcnuas.so` (verbs provider built without the rdma-core tree) |
+| `vfio-user/` | `cnuasnic-vfu`: the device as a standalone vfio-user server for unmodified QEMU (see `vfio-user/README.md`) |
+| `third_party/libvfio-user` | Submodule: [nutanix/libvfio-user](https://github.com/nutanix/libvfio-user), used by `vfio-user/` |
 | `qemu/` | Submodule: [PacketFive/qemu](https://github.com/PacketFive/qemu) - host-side virtual NIC device |
 | `LICENSE` | Dual GPL-2.0-or-later **OR** MIT (kernel modules are GPL-only) |
 
@@ -40,6 +42,9 @@ make -C kernel KDIR=/lib/modules/$(uname -r)/build
 
 # Standalone userspace provider (libcnuas.so)
 make -C userspace
+
+# vfio-user device server (cnuasnic-vfu)
+make -C vfio-user
 
 # rdma-core provider:
 # Copy rdma-core/ contents into the upstream rdma-core source tree under

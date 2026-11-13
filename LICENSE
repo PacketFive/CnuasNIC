@@ -14,7 +14,13 @@ for convenience only.
 * userspace/ — Standalone libcnuas.so verbs provider.
   SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 
-* kernel/PEERMEM.md, README.md — Documentation.
+* vfio-user/ - cnuasnic-vfu vfio-user device server and its test.
+  SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+* third_party/libvfio-user/ - git submodule pointing to
+  nutanix/libvfio-user (BSD-3-Clause).
+
+* kernel/PEERMEM.md, vfio-user/README.md, README.md — Documentation.
   SPDX-License-Identifier: CC-BY-4.0
 
 * qemu/ — git submodule pointing to PacketFive/qemu (GPL-2.0-or-later).
