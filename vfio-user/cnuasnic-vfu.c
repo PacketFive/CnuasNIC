@@ -8,6 +8,7 @@
  * Copyright (c) 2026 PacketFive
  */
 
+#include <alloca.h>
 #include <err.h>
 #include <errno.h>
 #include <getopt.h>
@@ -18,7 +19,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <sys/un.h>
 #include <syslog.h>
 #include <unistd.h>
 
@@ -31,7 +36,10 @@
 #define CNUASNIC_REVISION		1
 
 #define CNUASNIC_BAR0_SIZE		4096
-#define CNUASNIC_POLL_MS		1000
+#define CNUASNIC_MAX_FRAME		9216
+#define CNUASNIC_SOCK_BUF		(8 * 1024 * 1024)
+#define CNUASNIC_POLL_MS		1000	/* also the switch reconnect interval */
+#define CNUASNIC_DMA_SEGS		4
 
 #define REG_TX_ADDR_LO			0x00
 #define REG_TX_ADDR_HI			0x04
@@ -51,6 +59,8 @@
 #define IRQ_TX_COMPLETE			(1u << 1)
 #define IRQ_LINK_CHANGE			(1u << 2)
 
+#define LINK_UP				(1u << 0)
+
 /* PCIe link: 32 GT/s (Gen5), x16 */
 #define CNUASNIC_LINK_SPEED		5
 #define CNUASNIC_LINK_SPEEDS		0x3e
@@ -58,6 +68,8 @@
 
 struct cnuasnic {
 	vfu_ctx_t *vfu;
+	const char *switch_path;
+	int sock;
 	uint8_t mac[6];
 
 	uint32_t tx_addr_lo;
@@ -107,6 +119,120 @@ static void irq_state_cb(vfu_ctx_t *vfu, uint32_t start, uint32_t count,
 		nic_update_irq(vfu_get_private(vfu));
 }
 
+static void nic_set_link(struct cnuasnic *n, bool up)
+{
+	uint32_t status = up ? LINK_UP : 0;
+
+	if (n->link_status == status)
+		return;
+	n->link_status = status;
+	n->irq_status |= IRQ_LINK_CHANGE;
+	nic_update_irq(n);
+}
+
+/*
+ * Copy to or from guest memory through the client's shared mappings. The
+ * message-based vfu_sgl_read()/vfu_sgl_write() path is not used: it can race
+ * with client requests on the single vfio-user socket.
+ */
+static int nic_dma(struct cnuasnic *n, uint64_t addr, void *buf, size_t len,
+		   bool write)
+{
+	dma_sg_t *sg = alloca(dma_sg_size() * CNUASNIC_DMA_SEGS);
+	struct iovec iov[CNUASNIC_DMA_SEGS];
+	uint8_t *p = buf;
+	int cnt, i;
+
+	cnt = vfu_addr_to_sgl(n->vfu, (vfu_dma_addr_t)(uintptr_t)addr, len,
+			      sg, CNUASNIC_DMA_SEGS,
+			      write ? PROT_READ | PROT_WRITE : PROT_READ);
+	if (cnt < 0)
+		return -1;
+	if (vfu_sgl_get(n->vfu, sg, iov, cnt, 0) < 0)
+		return -1;
+	for (i = 0; i < cnt; i++) {
+		if (write)
+			memcpy(iov[i].iov_base, p, iov[i].iov_len);
+		else
+			memcpy(p, iov[i].iov_base, iov[i].iov_len);
+		p += iov[i].iov_len;
+	}
+	vfu_sgl_put(n->vfu, sg, iov, cnt);
+	return 0;
+}
+
+static void nic_disconnect(struct cnuasnic *n)
+{
+	if (n->sock >= 0) {
+		close(n->sock);
+		n->sock = -1;
+	}
+	nic_set_link(n, false);
+}
+
+static void nic_connect(struct cnuasnic *n)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	int size = CNUASNIC_SOCK_BUF;
+	int fd;
+
+	if (!n->switch_path || n->sock >= 0)
+		return;
+	if (strlen(n->switch_path) >= sizeof(addr.sun_path)) {
+		vfu_log(n->vfu, LOG_ERR, "switch socket path is too long");
+		n->switch_path = NULL;
+		return;
+	}
+
+	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		vfu_log(n->vfu, LOG_ERR, "socket: %m");
+		return;
+	}
+	strcpy(addr.sun_path, n->switch_path);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		close(fd);
+		return;
+	}
+	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+
+	n->sock = fd;
+	vfu_log(n->vfu, LOG_INFO, "connected to switch %s", n->switch_path);
+	nic_set_link(n, true);
+}
+
+static void nic_transmit(struct cnuasnic *n)
+{
+	uint8_t frame[CNUASNIC_MAX_FRAME];
+	uint64_t addr;
+	ssize_t sent;
+
+	if (!n->tx_len || n->tx_len > sizeof(frame)) {
+		vfu_log(n->vfu, LOG_ERR, "invalid TX length %u", n->tx_len);
+		return;
+	}
+
+	addr = (uint64_t)n->tx_addr_hi << 32 | n->tx_addr_lo;
+	if (nic_dma(n, addr, frame, n->tx_len, false) < 0) {
+		vfu_log(n->vfu, LOG_ERR, "TX DMA read failed at 0x%llx: %m",
+			(unsigned long long)addr);
+		return;
+	}
+
+	if (n->sock >= 0 && n->link_status == LINK_UP) {
+		sent = send(n->sock, frame, n->tx_len, MSG_NOSIGNAL);
+		if (sent < 0) {
+			vfu_log(n->vfu, LOG_ERR, "TX failed: %m");
+			if (errno != EAGAIN && errno != EWOULDBLOCK)
+				nic_disconnect(n);
+		}
+	}
+
+	n->irq_status |= IRQ_TX_COMPLETE;
+	nic_update_irq(n);
+}
+
 static uint32_t bar0_read(struct cnuasnic *n, loff_t offset)
 {
 	switch (offset) {
@@ -149,6 +275,9 @@ static void bar0_write(struct cnuasnic *n, loff_t offset, uint32_t value)
 		break;
 	case REG_TX_LEN:
 		n->tx_len = value;
+		break;
+	case REG_TX_DOORBELL:
+		nic_transmit(n);
 		break;
 	case REG_RX_ADDR_LO:
 		n->rx_addr_lo = value;
@@ -209,6 +338,28 @@ static int reset_cb(vfu_ctx_t *vfu, vfu_reset_type_t type)
 	vfu_log(vfu, LOG_INFO, "reset (type %d)", type);
 	nic_reset_regs(vfu_get_private(vfu));
 	return 0;
+}
+
+/*
+ * All DMA is issued from the main loop between vfu_run_ctx() calls, never
+ * concurrently with it, so the device is always quiescent when asked.
+ */
+static int quiesce_cb(vfu_ctx_t *vfu)
+{
+	(void)vfu;
+	return 0;
+}
+
+static void dma_register_cb(vfu_ctx_t *vfu, vfu_dma_info_t *info)
+{
+	(void)vfu;
+	(void)info;
+}
+
+static void dma_unregister_cb(vfu_ctx_t *vfu, vfu_dma_info_t *info)
+{
+	(void)vfu;
+	(void)info;
 }
 
 static int parse_mac(const char *s, uint8_t mac[6])
@@ -288,8 +439,12 @@ static void setup_pci(struct cnuasnic *n)
 					 irq_state_cb) < 0)
 		err(EXIT_FAILURE, "set up INTx state callback");
 
+	if (vfu_setup_device_dma(n->vfu, LIBVFIO_USER_MAX_DMA_REGIONS,
+				 dma_register_cb, dma_unregister_cb) < 0)
+		err(EXIT_FAILURE, "set up DMA");
 	if (vfu_setup_device_reset_cb(n->vfu, reset_cb) < 0)
 		err(EXIT_FAILURE, "set up reset callback");
+	vfu_setup_device_quiesce_cb(n->vfu, quiesce_cb);
 }
 
 static void usage(FILE *f, const char *prog)
@@ -299,6 +454,7 @@ static void usage(FILE *f, const char *prog)
 		"\n"
 		"Serve a CnuasNIC device on the vfio-user socket SOCKET.\n"
 		"\n"
+		"  -s, --switch PATH   connect to the Cnuas switch port socket PATH\n"
 		"  -m, --mac ADDR      MAC address (default: random, locally administered)\n"
 		"  -v, --verbose       log debug messages\n"
 		"  -h, --help          show this help\n",
@@ -308,19 +464,23 @@ static void usage(FILE *f, const char *prog)
 int main(int argc, char *argv[])
 {
 	static const struct option opts[] = {
+		{ "switch", required_argument, NULL, 's' },
 		{ "mac", required_argument, NULL, 'm' },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
-	struct cnuasnic n = { 0 };
+	struct cnuasnic n = { .sock = -1 };
 	struct sigaction sa = { .sa_handler = on_signal };
 	bool have_mac = false, attached = false;
 	int level = LOG_INFO;
 	int opt;
 
-	while ((opt = getopt_long(argc, argv, "m:vh", opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "s:m:vh", opts, NULL)) != -1) {
 		switch (opt) {
+		case 's':
+			n.switch_path = optarg;
+			break;
 		case 'm':
 			if (parse_mac(optarg, n.mac) < 0)
 				errx(EXIT_FAILURE, "invalid MAC address '%s'",
@@ -347,6 +507,7 @@ int main(int argc, char *argv[])
 
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
+	signal(SIGPIPE, SIG_IGN);
 
 	n.vfu = vfu_create_ctx(VFU_TRANS_SOCK, argv[optind],
 			       LIBVFIO_USER_FLAG_ATTACH_NB, &n,
@@ -362,6 +523,7 @@ int main(int argc, char *argv[])
 		"listening on %s, MAC %02x:%02x:%02x:%02x:%02x:%02x",
 		argv[optind], n.mac[0], n.mac[1], n.mac[2], n.mac[3],
 		n.mac[4], n.mac[5]);
+	nic_connect(&n);
 
 	while (!stop) {
 		struct pollfd pfd;
@@ -395,8 +557,11 @@ int main(int argc, char *argv[])
 				}
 			}
 		}
+		nic_connect(&n);
 	}
 
 	vfu_destroy_ctx(n.vfu);
+	if (n.sock >= 0)
+		close(n.sock);
 	return EXIT_SUCCESS;
 }
