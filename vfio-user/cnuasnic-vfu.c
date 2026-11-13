@@ -85,6 +85,28 @@ static void log_cb(vfu_ctx_t *vfu, int level, const char *msg)
 		level <= LOG_ERR ? "error: " : "", msg);
 }
 
+static void nic_update_irq(struct cnuasnic *n)
+{
+	if (!(n->irq_status & n->irq_mask))
+		return;
+	/* ENOENT: the guest has not enabled INTx or MSI yet */
+	if (vfu_irq_trigger(n->vfu, 0) < 0 && errno != ENOENT)
+		vfu_log(n->vfu, LOG_ERR, "IRQ trigger failed: %m");
+}
+
+/*
+ * vfio INTx is masked after each trigger and unmasked on guest EOI. Raise it
+ * again on unmask while a source is still pending, as a level line would.
+ */
+static void irq_state_cb(vfu_ctx_t *vfu, uint32_t start, uint32_t count,
+			 bool mask)
+{
+	(void)start;
+	(void)count;
+	if (!mask)
+		nic_update_irq(vfu_get_private(vfu));
+}
+
 static uint32_t bar0_read(struct cnuasnic *n, loff_t offset)
 {
 	switch (offset) {
@@ -139,6 +161,7 @@ static void bar0_write(struct cnuasnic *n, loff_t offset, uint32_t value)
 		break;
 	case REG_IRQ_MASK:
 		n->irq_mask = value;
+		nic_update_irq(n);
 		break;
 	default:
 		vfu_log(n->vfu, LOG_DEBUG, "write to unknown register 0x%llx",
@@ -216,6 +239,10 @@ static void random_mac(uint8_t mac[6])
 static void setup_pci(struct cnuasnic *n)
 {
 	vfu_pci_config_space_t *cfg;
+	struct msicap msi = {
+		.hdr.id = PCI_CAP_ID_MSI,
+		.mc.c64 = 1,
+	};
 	struct pxcap px = {
 		.hdr.id = PCI_CAP_ID_EXP,
 		.pxcaps.ver = 2,
@@ -236,7 +263,10 @@ static void setup_pci(struct cnuasnic *n)
 
 	cfg = vfu_pci_get_config_space(n->vfu);
 	cfg->hdr.rid = CNUASNIC_REVISION;
+	cfg->hdr.intr.ipin = 1;
 
+	if (vfu_pci_add_capability(n->vfu, 0, 0, &msi) < 0)
+		err(EXIT_FAILURE, "add MSI capability");
 	pos = vfu_pci_add_capability(n->vfu, 0, 0, &px);
 	if (pos < 0)
 		err(EXIT_FAILURE, "add PCIe capability");
@@ -250,6 +280,13 @@ static void setup_pci(struct cnuasnic *n)
 			     VFU_REGION_FLAG_RW | VFU_REGION_FLAG_MEM,
 			     NULL, 0, -1, 0) < 0)
 		err(EXIT_FAILURE, "set up BAR0");
+
+	if (vfu_setup_device_nr_irqs(n->vfu, VFU_DEV_INTX_IRQ, 1) < 0 ||
+	    vfu_setup_device_nr_irqs(n->vfu, VFU_DEV_MSI_IRQ, 1) < 0)
+		err(EXIT_FAILURE, "set up IRQs");
+	if (vfu_setup_irq_state_callback(n->vfu, VFU_DEV_INTX_IRQ,
+					 irq_state_cb) < 0)
+		err(EXIT_FAILURE, "set up INTx state callback");
 
 	if (vfu_setup_device_reset_cb(n->vfu, reset_cb) < 0)
 		err(EXIT_FAILURE, "set up reset callback");
