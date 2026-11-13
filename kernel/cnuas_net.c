@@ -135,6 +135,11 @@ static netdev_tx_t cnuas_xmit(struct sk_buff *skb, struct net_device *netdev)
 	cnuas_write(adapter, REG_TX_ADDR_HI, upper_32_bits(adapter->tx_dma));
 	cnuas_write(adapter, REG_TX_LEN, len);
 	cnuas_write(adapter, REG_TX_DOORBELL, 1);
+	/*
+	 * MMIO writes are posted. Read back to make sure the device has
+	 * consumed tx_buf before the next frame overwrites it.
+	 */
+	cnuas_read(adapter, REG_IRQ_STATUS);
 
 	adapter->tx_packets++;
 	adapter->tx_bytes += len;
