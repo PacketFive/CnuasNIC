@@ -60,6 +60,7 @@
 #define IRQ_LINK_CHANGE			(1u << 2)
 
 #define LINK_UP				(1u << 0)
+#define RX_READY			(1u << 0)
 
 /* PCIe link: 32 GT/s (Gen5), x16 */
 #define CNUASNIC_LINK_SPEED		5
@@ -77,6 +78,8 @@ struct cnuasnic {
 	uint32_t tx_len;
 	uint32_t rx_addr_lo;
 	uint32_t rx_addr_hi;
+	uint32_t rx_len;
+	uint32_t rx_status;
 	uint32_t irq_status;
 	uint32_t irq_mask;
 	uint32_t link_status;
@@ -233,6 +236,52 @@ static void nic_transmit(struct cnuasnic *n)
 	nic_update_irq(n);
 }
 
+static void nic_receive(struct cnuasnic *n)
+{
+	uint8_t frame[CNUASNIC_MAX_FRAME];
+	uint64_t addr;
+	ssize_t len;
+
+	if (n->sock < 0 || n->rx_status == RX_READY)
+		return;
+
+	/* MSG_TRUNC returns the real length so oversized frames are seen */
+	len = recv(n->sock, frame, sizeof(frame), MSG_DONTWAIT | MSG_TRUNC);
+	if (len == 0) {
+		vfu_log(n->vfu, LOG_INFO, "switch closed the connection");
+		nic_disconnect(n);
+		return;
+	}
+	if (len < 0) {
+		if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+			vfu_log(n->vfu, LOG_ERR, "RX failed: %m");
+			nic_disconnect(n);
+		}
+		return;
+	}
+	if ((size_t)len > sizeof(frame)) {
+		vfu_log(n->vfu, LOG_ERR, "dropped %zd-byte frame, maximum is %d",
+			len, CNUASNIC_MAX_FRAME);
+		return;
+	}
+
+	addr = (uint64_t)n->rx_addr_hi << 32 | n->rx_addr_lo;
+	if (!addr) {
+		vfu_log(n->vfu, LOG_ERR, "dropped frame without a guest buffer");
+		return;
+	}
+	if (nic_dma(n, addr, frame, len, true) < 0) {
+		vfu_log(n->vfu, LOG_ERR, "RX DMA write failed at 0x%llx: %m",
+			(unsigned long long)addr);
+		return;
+	}
+
+	n->rx_len = len;
+	n->rx_status = RX_READY;
+	n->irq_status |= IRQ_RX_COMPLETE;
+	nic_update_irq(n);
+}
+
 static uint32_t bar0_read(struct cnuasnic *n, loff_t offset)
 {
 	switch (offset) {
@@ -246,6 +295,10 @@ static uint32_t bar0_read(struct cnuasnic *n, loff_t offset)
 		return n->rx_addr_lo;
 	case REG_RX_ADDR_HI:
 		return n->rx_addr_hi;
+	case REG_RX_LEN:
+		return n->rx_len;
+	case REG_RX_STATUS:
+		return n->rx_status;
 	case REG_IRQ_STATUS:
 		return n->irq_status;
 	case REG_IRQ_MASK:
@@ -284,6 +337,12 @@ static void bar0_write(struct cnuasnic *n, loff_t offset, uint32_t value)
 		break;
 	case REG_RX_ADDR_HI:
 		n->rx_addr_hi = value;
+		break;
+	case REG_RX_STATUS:
+		if (!value && n->rx_status == RX_READY) {
+			n->rx_status = 0;
+			n->rx_len = 0;
+		}
 		break;
 	case REG_IRQ_STATUS:
 		n->irq_status &= ~value;
@@ -329,6 +388,8 @@ static void nic_reset_regs(struct cnuasnic *n)
 	n->tx_len = 0;
 	n->rx_addr_lo = 0;
 	n->rx_addr_hi = 0;
+	n->rx_len = 0;
+	n->rx_status = 0;
 	n->irq_status = 0;
 	n->irq_mask = 0;
 }
@@ -526,7 +587,8 @@ int main(int argc, char *argv[])
 	nic_connect(&n);
 
 	while (!stop) {
-		struct pollfd pfd;
+		struct pollfd pfd[2];
+		int nfds = 1;
 
 		if (!attached) {
 			if (vfu_attach_ctx(n.vfu) == 0) {
@@ -537,16 +599,22 @@ int main(int argc, char *argv[])
 			}
 		}
 
-		pfd.fd = vfu_get_poll_fd(n.vfu);
-		pfd.events = POLLIN;
+		pfd[0].fd = vfu_get_poll_fd(n.vfu);
+		pfd[0].events = POLLIN;
+		/* One receive slot: leave frames queued until it is free */
+		if (attached && n.sock >= 0 && n.rx_status != RX_READY) {
+			pfd[1].fd = n.sock;
+			pfd[1].events = POLLIN;
+			nfds = 2;
+		}
 
-		if (poll(&pfd, 1, CNUASNIC_POLL_MS) < 0) {
+		if (poll(pfd, nfds, CNUASNIC_POLL_MS) < 0) {
 			if (errno == EINTR)
 				continue;
 			err(EXIT_FAILURE, "poll");
 		}
 
-		if (attached && pfd.revents) {
+		if (attached && pfd[0].revents) {
 			if (vfu_run_ctx(n.vfu) < 0) {
 				if (errno == ENOTCONN) {
 					vfu_log(n.vfu, LOG_INFO,
@@ -557,6 +625,8 @@ int main(int argc, char *argv[])
 				}
 			}
 		}
+		if (nfds == 2 && pfd[1].revents)
+			nic_receive(&n);
 		nic_connect(&n);
 	}
 
