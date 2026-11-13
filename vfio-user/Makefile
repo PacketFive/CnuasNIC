@@ -3,6 +3,7 @@
 # CnuasNIC vfio-user server
 #
 #   make            build against libvfio-user from ../third_party
+#   make check      run the functional test (needs QEMU 10.1 or later)
 #
 # To use an installed libvfio-user instead of the submodule:
 #   make LIBVFIO_USER_CFLAGS=-I/usr/local/include/vfio-user \
@@ -13,6 +14,8 @@ CFLAGS ?= -O2 -g
 CFLAGS += -Wall -Wextra
 MESON ?= meson
 NINJA ?= ninja
+PYTHON ?= python3
+QEMU ?= qemu-system-x86_64
 
 SUBMODULE := ../third_party/libvfio-user
 VFU_BUILD := build/libvfio-user
@@ -38,7 +41,10 @@ $(VFU_LIB):
 		$(VFU_BUILD) $(SUBMODULE)
 	$(NINJA) -C $(VFU_BUILD) lib/libvfio-user.a
 
+check: cnuasnic-vfu
+	$(PYTHON) tests/test-cnuasnic-vfu.py ./cnuasnic-vfu $(QEMU)
+
 clean:
 	rm -rf build cnuasnic-vfu
 
-.PHONY: all clean
+.PHONY: all check clean
